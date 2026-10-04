@@ -1623,6 +1623,13 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
 
     test_cases.emplace_back(new test_flash_attn_ext_q8_signed_values());
 
+    // yue2 NAR shape, correctness side (local, not for upstream): aligned and unaligned KV
+    for (int64_t kv : { 1024, 1100 }) {
+        for (ggml_prec prec : { GGML_PREC_F32, GGML_PREC_DEFAULT }) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {2, 1}, kv, 333, true, false, 0, 0, prec, GGML_TYPE_F16, GGML_TYPE_F16));
+        }
+    }
+
     // asymmetric head_dim (hsk != hsv) with one or both sides not 64-aligned
     test_cases.emplace_back(new test_flash_attn_ext(72, 64, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(64, 72, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
@@ -2171,6 +2178,15 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         for (int64_t nb : {1, 4}) {
             test_cases.emplace_back(new test_flash_attn_ext_swa(8, 6, kv, nb, 512));
             test_cases.emplace_back(new test_flash_attn_ext_swa(8, 6, kv, nb,  kv));
+        }
+    }
+
+    // yue2 NAR (local, not for upstream): hs 128, 8 kv heads x2 GQA, non-causal, F16 K/V + mask
+    for (int64_t nb : { 1024, 4109, 7000 }) {
+        for (int64_t kv : { 4096, 10770, 10784, 10816, 11008, 17000 }) {
+            for (ggml_prec prec : { GGML_PREC_F32, GGML_PREC_DEFAULT }) {
+                test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {2, 1}, kv, nb, true, false, 0, 0, prec, GGML_TYPE_F16, GGML_TYPE_F16));
+            }
         }
     }
 
