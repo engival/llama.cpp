@@ -6522,10 +6522,29 @@ void server_routes::init_routes() {
                 common_chat_session seg_session; // render only
                 json seg_data = oaicompat_chat_params_parse(ctx_server.vocab, seg_body, meta->chat_params, files, seg_session);
                 std::string prompt = seg_data.at("prompt").get<std::string>();
-                const json spans = json_value(seg_data, "message_spans", json::array());
-                const size_t cut = !spans.empty() && spans.back().at("role") == "user"
-                    ? spans.back().at("pos").get<size_t>() : prompt.size() + 1;
-                if (cut > prompt.size()) {
+                // cut at the sentinel turn's opener: the last user delimiter before
+                // the sentinel's input part
+                size_t sentinel = std::string::npos;
+                size_t pos = 0;
+                for (const auto & part : seg_session.prompt().parts) {
+                    if (part.is_input() && part.text == "x") {
+                        sentinel = pos;
+                    }
+                    pos += part.text.size();
+                }
+                size_t cut = std::string::npos;
+                if (sentinel != std::string::npos) {
+                    for (const auto & d : seg_session.message_delimiters().delimiters) {
+                        if (d.role != COMMON_CHAT_ROLE_USER || d.delimiter.empty()) {
+                            continue;
+                        }
+                        const size_t at = prompt.rfind(d.delimiter, sentinel);
+                        if (at != std::string::npos && (cut == std::string::npos || at > cut)) {
+                            cut = at;
+                        }
+                    }
+                }
+                if (cut == std::string::npos || cut > prompt.size()) {
                     res->error(format_error_response("template yields no usable message spans; cannot close segment " + std::to_string(i), ERROR_TYPE_NOT_SUPPORTED));
                     return res;
                 }
