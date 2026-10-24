@@ -6519,7 +6519,8 @@ void server_routes::init_routes() {
                 seg_body["add_generation_prompt"] = false;
                 if (segments[i].contains("tools"))                seg_body["tools"]                = segments[i].at("tools");
                 if (segments[i].contains("chat_template_kwargs")) seg_body["chat_template_kwargs"] = segments[i].at("chat_template_kwargs");
-                json seg_data = oaicompat_chat_params_parse(seg_body, meta->chat_params, files);
+                common_chat_session seg_session; // render only
+                json seg_data = oaicompat_chat_params_parse(ctx_server.vocab, seg_body, meta->chat_params, files, seg_session);
                 std::string prompt = seg_data.at("prompt").get<std::string>();
                 const json spans = json_value(seg_data, "message_spans", json::array());
                 const size_t cut = !spans.empty() && spans.back().at("role") == "user"
@@ -6537,7 +6538,8 @@ void server_routes::init_routes() {
             body["messages"] = segments.back().at("messages");
             if (segments.back().contains("tools"))                body["tools"]                = segments.back().at("tools");
             if (segments.back().contains("chat_template_kwargs")) body["chat_template_kwargs"] = segments.back().at("chat_template_kwargs");
-            json data = oaicompat_chat_params_parse(body, meta->chat_params, files);
+            common_chat_session session;
+            json data = oaicompat_chat_params_parse(ctx_server.vocab, body, meta->chat_params, files, session);
             if (!joined.empty()) {
                 std::string tail = data.at("prompt").get<std::string>();
                 strip_bos(tail);
@@ -6549,7 +6551,8 @@ void server_routes::init_routes() {
                 SERVER_TASK_TYPE_COMPLETION,
                 data,
                 files,
-                TASK_RESPONSE_TYPE_OAI_CHAT);
+                TASK_RESPONSE_TYPE_OAI_CHAT,
+                session);
         }
 
         if (!body.contains("prompt")) {
@@ -6573,13 +6576,16 @@ void server_routes::init_routes() {
         if (!body.contains("messages")) {
             body["messages"] = json::array({ {{"role", "user"}, {"content", ""}} });
         }
+        common_chat_session session;
         json data = oaicompat_chat_params_parse(
+            ctx_server.vocab,
             body,
             meta->chat_params,
-            files);
+            files,
+            session);
         if (!prefill.empty()) {
-            data["prompt"]            = raw_prompt.get<std::string>() + prefill;
-            data["generation_prompt"] = prefill;
+            data["prompt"] = raw_prompt.get<std::string>() + prefill;
+            session.set_generation_prompt(ctx_server.vocab, prefill);
         } else {
             // Without a prefill the stub-derived generation_prompt stands in; the
             // caller's prompt must then end with exactly those bytes.
@@ -6591,7 +6597,8 @@ void server_routes::init_routes() {
             SERVER_TASK_TYPE_COMPLETION,
             data,
             files,
-            TASK_RESPONSE_TYPE_OAI_CHAT);
+            TASK_RESPONSE_TYPE_OAI_CHAT,
+            session);
     };
 
     this->post_chat_completions = [this](const server_http_req & req) {

@@ -2195,6 +2195,11 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
     }
 }
 
+void common_chat_session::set_generation_prompt(const llama_vocab * vocab, const std::string & text) {
+    generation_prompt_text          = text;
+    parser_params.generation_prompt = vocab ? common_chat_input_tokenize(vocab, text) : common_chat_input(text);
+}
+
 void common_chat_session::apply_sampling(common_params_sampling & sampling) const {
     if (!templated) {
         return;
