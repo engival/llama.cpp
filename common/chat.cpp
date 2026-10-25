@@ -1837,18 +1837,23 @@ static common_chat_params common_chat_templates_apply_legacy(const struct common
 
     const std::vector<std::string> media_markers = chat_collect_media_markers(inputs.messages);
 
+    // DeepSeek-OCR reads "<image>task" (as llama-mtmd-cli builds it): a newline after
+    // the image makes it emit EOS at once, and task-before-image misreads digits
+    const bool glue_media = tmpls->template_default->source() == "deepseek-ocr";
+
     for (const auto & msg : inputs.messages) {
         auto content = msg.content;
+        bool after_media = false;
         for (const auto & part : msg.content_parts) {
             if (part.type != "text" && part.type != "media_marker") {
                 LOG_WRN("Ignoring non-text content part: %s\n", part.type.c_str());
                 continue;
             }
-            if (!content.empty()) {
+            if (!content.empty() && !(glue_media && after_media)) {
                 content += "\n";
-                ;
             }
             content += part.text;
+            after_media = part.type == "media_marker";
         }
         contents.emplace_back(std::move(content));
     }
