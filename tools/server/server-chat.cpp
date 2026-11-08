@@ -422,7 +422,31 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
     }
     const json & messages = body.at("messages");
     if (messages.is_array()) {
-        for (const auto & msg : messages) {
+        for (const auto & msg_in : messages) {
+            // A system message inside the conversation (Claude Code sends its environment block
+            // that way): most chat templates accept a system message only first, so it becomes
+            // a user turn, its text wrapped the way Claude Code marks injected context.
+            json msg_user;
+            const json * msg_ptr = &msg_in;
+            if (json_value(msg_in, "role", std::string()) == "system") {
+                const json content = json_value(msg_in, "content", json());
+                std::string text;
+                if (content.is_string()) {
+                    text = content.get<std::string>();
+                } else if (content.is_array()) {
+                    for (const auto & block : content) {
+                        if (json_value(block, "type", std::string()) == "text") {
+                            text += json_value(block, "text", std::string());
+                        }
+                    }
+                }
+                msg_user = {
+                    {"role", "user"},
+                    {"content", "<system-reminder>\n" + text + "\n</system-reminder>"}
+                };
+                msg_ptr = &msg_user;
+            }
+            const json & msg = *msg_ptr;
             std::string role = json_value(msg, "role", std::string());
 
             if (!msg.contains("content")) {
