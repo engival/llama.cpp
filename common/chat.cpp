@@ -1697,6 +1697,29 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
         workaround::trim_all_content(trimmed_messages);
         messages_to_render = &trimmed_messages;
     }
+    if (src.find("tool_reference") == std::string::npos) {
+        // a template that does not know tool_reference parts raises on them (Qwen: "Unexpected item type in
+        // content"); it lists deferred tools with the others, so the reference becomes a plain text note
+        const auto has_ref = [](const common_chat_msg & msg) {
+            return std::any_of(msg.content_parts.begin(), msg.content_parts.end(),
+                               [](const common_chat_msg_content_part & part) { return part.type == "tool_reference"; });
+        };
+        if (std::any_of(messages_to_render->begin(), messages_to_render->end(), has_ref)) {
+            if (messages_to_render != &trimmed_messages) {
+                trimmed_messages   = inputs.messages;
+                messages_to_render = &trimmed_messages;
+            }
+            for (auto & msg : trimmed_messages) {
+                for (auto & part : msg.content_parts) {
+                    if (part.type == "tool_reference") {
+                        part.type = "text";
+                        part.text = "Tool loaded: " + part.name;
+                        part.name.clear();
+                    }
+                }
+            }
+        }
+    }
     params.media_markers = chat_collect_media_markers(*messages_to_render);
     params.messages              = src.find("｜DSML｜ calls>") != std::string::npos ?
                                        render_message_to_json_deepseek_v4_1(*messages_to_render, tmpl.original_caps()) :
