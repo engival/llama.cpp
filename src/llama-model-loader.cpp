@@ -10,6 +10,7 @@
 #include <array>
 #include <cinttypes>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <future>
 #include <regex>
@@ -1595,6 +1596,34 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
 void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps) {
     // note: read_lazy also requires mmap; this condition make sure it's usable even when --load-mode is not set to mmap
     if (use_mmap || lazy.any()) {
+        // prefetching more than fits in RAM reads the whole model from disk only to evict most of
+        // it again: what stays cached is the tail of the last file, not the tensors that get used,
+        // and the rest of the system is pushed out of RAM on the way
+        if (prefetch && use_mmap) {
+            const char * env = getenv("LLAMA_NO_PREFETCH");
+            size_t n_eager = 0;
+            for (uint32_t idx = 0; idx < files.size(); idx++) {
+                n_eager += files[idx]->size();
+                for (const auto & range : lazy.for_file(idx)) {
+                    n_eager -= range.second - range.first;
+                }
+            }
+            size_t ram_free = 0;
+            size_t ram_total = 0;
+            auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            if (cpu_dev) {
+                ggml_backend_dev_memory(cpu_dev, &ram_free, &ram_total);
+            }
+            if (env && atoi(env) != 0) {
+                LLAMA_LOG_INFO("%s: LLAMA_NO_PREFETCH is set, not prefetching the model files\n", __func__);
+                prefetch = false;
+            } else if (ram_total > 0 && n_eager > ram_total) {
+                LLAMA_LOG_INFO("%s: model files (%zu MiB) exceed RAM (%zu MiB), not prefetching them\n",
+                        __func__, n_eager/1024/1024, ram_total/1024/1024);
+                prefetch = false;
+            }
+        }
+
         mappings.reserve(files.size());
         mmaps_used.reserve(files.size());
         for (uint32_t idx = 0; idx < files.size(); idx++) {
