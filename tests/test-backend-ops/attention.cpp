@@ -601,6 +601,29 @@ struct test_flash_attn_ext_mask_shared : public test_flash_attn_ext {
     }
 };
 
+// yue2 NAR (local): the mask only hides the last kv_pad columns of a cache padded up to 64
+struct test_flash_attn_ext_pad_mask : public test_flash_attn_ext {
+    static constexpr int kv_pad = 33;
+
+    using test_flash_attn_ext::test_flash_attn_ext;
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",kv_pad=" + std::to_string(kv_pad);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+        std::vector<ggml_fp16_t> data(ggml_nelements(m), ggml_fp32_to_fp16(0.0f));
+        for (int64_t r = 0; r < ggml_nrows(m); r++) {
+            for (int64_t c = m->ne[0] - kv_pad; c < m->ne[0]; c++) {
+                data[r * m->ne[0] + c] = ggml_fp32_to_fp16(-INFINITY);
+            }
+        }
+        ggml_backend_tensor_set(m, data.data(), 0, ggml_nbytes(m));
+    }
+};
+
 // GGML_OP_FLASH_ATTN_EXT with kv_rows: each q slice attends to its own list of K/V cache rows
 struct test_flash_attn_ext_kv_rows : public test_case {
     const int64_t hs;
@@ -1623,6 +1646,15 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
 
     test_cases.emplace_back(new test_flash_attn_ext_q8_signed_values());
 
+    // yue2 NAR shape, correctness side (local, not for upstream): aligned and unaligned KV
+    for (int64_t kv : { 1024, 1100 }) {
+        for (ggml_prec prec : { GGML_PREC_F32, GGML_PREC_UNDEFINED }) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {2, 1}, kv, 333, true, false, 0, 0, prec, GGML_TYPE_F16, GGML_TYPE_F16));
+        }
+    }
+    // yue2 NAR padding-only mask, correctness side (local)
+    test_cases.emplace_back(new test_flash_attn_ext_pad_mask(128, 128, 8, {2, 1}, 1024, 333, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+
     // asymmetric head_dim (hsk != hsv) with one or both sides not 64-aligned
     test_cases.emplace_back(new test_flash_attn_ext(72, 64, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(64, 72, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
@@ -2173,6 +2205,28 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
             test_cases.emplace_back(new test_flash_attn_ext_swa(8, 6, kv, nb,  kv));
         }
     }
+
+    // yue2 NAR (local, not for upstream): hs 128, 8 kv heads x2 GQA, non-causal, F16 K/V + mask
+    for (int64_t nb : { 1024, 4109, 7000 }) {
+        for (int64_t kv : { 4096, 10770, 10784, 10816, 11008, 17000 }) {
+            for (ggml_prec prec : { GGML_PREC_F32, GGML_PREC_UNDEFINED }) {
+                test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {2, 1}, kv, nb, true, false, 0, 0, prec, GGML_TYPE_F16, GGML_TYPE_F16));
+            }
+        }
+    }
+
+    // cm1 FA rewrite baselines (local): yue2 NAR exact eval shape, Qwen3.8 prefill
+    // (hs 256, 4 kv heads x6 GQA, ubatch 512), hs 64, short KV
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {2, 1}, 9408, 3823, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    // yue2 NAR runs unmasked unless N needs padding (and then mask-opt skips all but the last block)
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {2, 1}, 9408, 3823, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext_pad_mask(128, 128, 8, {2, 1}, 9408, 3823, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    for (int64_t kv : { 4096, 16384, 65536 }) {
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {4, 1}, 4096, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {2, 1}, 512, 3823, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
 
     // Sparse flash attention (n_kv_max hint) decode across KV depths.
     // Shapes: 576/512 DeepSeek MLA, 512/512 DeepSeek-V4/GLM-5.2, 256/256 gqa12 Qwen QSA.
