@@ -416,38 +416,17 @@ struct server_slot {
         return true;
     }
 
-    // the state skips the RAM tier: it is copied to a temporary buffer and written to the disk
+    // the state skips the RAM tier: it is streamed from the contexts to the file, without a copy in RAM
     bool prompt_save_disk(server_prompt_cache & prompt_cache, size_t cur_size_tgt, size_t cur_size_dft) const {
-        if (!prompt_cache.disk->wants(prompt)) {
-            SLT_TRC(*this, "%s", "prompt is not saved to disk (too short, or another lora config)\n");
-            return false;
-        }
+        const auto write_tgt = [this](std::ostream & out, size_t size) {
+            return server_state_seq_write(ctx_tgt, id, out, size);
+        };
+        const auto write_dft = [this](std::ostream & out, size_t size) {
+            return server_state_seq_write(ctx_dft, id, out, size);
+        };
 
-        // an unchanged state, e.g. an idle slot that was saved before, is not written again
-        if (prompt_cache.disk->contains(prompt.tokens)) {
-            SLT_TRC(*this, "%s", "prompt is already on disk, skipping\n");
-            return true;
-        }
-
-        server_prompt_cache_state cur;
-        cur.prompt = prompt.clone();
-
-        try {
-            cur.data.main.resize(cur_size_tgt);
-            cur.data.drft.resize(cur_size_dft);
-        } catch (const std::bad_alloc & e) {
-            SLT_ERR(*this, "failed to allocate memory for the disk prompt cache: %s\n", e.what());
-            return false;
-        }
-
-        const size_t n_tgt = llama_state_seq_get_data_ext(ctx_tgt, cur.data.main.data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
-        const size_t n_dft = ctx_dft ? llama_state_seq_get_data_ext(ctx_dft, cur.data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
-        if (n_tgt != cur_size_tgt || n_dft != cur_size_dft) {
-            SLT_ERR(*this, "%s", "failed to save complete prompt state\n");
-            return false;
-        }
-
-        return prompt_cache.save_to_disk(cur);
+        // an unchanged state, e.g. an idle slot that was saved before, is only touched
+        return prompt_cache.disk->save(prompt, cur_size_tgt, cur_size_dft, write_tgt, write_dft);
     }
 
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {

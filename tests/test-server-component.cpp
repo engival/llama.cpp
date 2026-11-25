@@ -301,6 +301,33 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_equal("checkpoint pos_max", ckpt_ref.pos_max, ckpt.pos_max);
         t.assert_true("checkpoint data", ckpt.data_tgt == ckpt_ref.data_tgt && ckpt.data_dft.empty() && ckpt.data_spec == ckpt_ref.data_spec);
 
+        // the streaming load, as the server uses it
+        {
+            using disk_t = server_prompt_cache_disk;
+
+            common_state_data main_out;
+            common_state_data drft_out;
+            const auto reader = [](common_state_data & out, size_t n_skip) {
+                return [&out, n_skip](std::istream & in, size_t size) {
+                    out.resize(size - n_skip);
+                    in.read((char *) out.data(), size - n_skip);
+                    return in.good();
+                };
+            };
+
+            const float f_keep = float(n_tok - 1) / n_tok;
+            server_prompt prompt_out;
+
+            t.assert_true("stream, keeps too little", disk.load(other.prompt.tokens, 0, n_max, f_keep, prompt_out, reader(main_out, 0), reader(drft_out, 0)) == disk_t::LOAD_NONE);
+            t.assert_true("stream, no draft context", disk.load(other.prompt.tokens, 0, n_max, -1.0f, prompt_out, reader(main_out, 0), disk_t::read_fn()) == disk_t::LOAD_NONE);
+            t.assert_true("stream, short reader", disk.load(other.prompt.tokens, 0, n_max, -1.0f, prompt_out, reader(main_out, 1), reader(drft_out, 0)) == disk_t::LOAD_ERROR);
+            t.assert_equal("stream, the file is kept", (size_t) 1, disk.get_entries().size());
+            t.assert_true("stream", disk.load(other.prompt.tokens, 0, n_max, f_keep - 0.01f, prompt_out, reader(main_out, 0), reader(drft_out, 0)) == disk_t::LOAD_OK);
+            t.assert_true("stream, state", main_out == state.data.main && drft_out == state.data.drft);
+            t.assert_equal("stream, tokens", n_tok, prompt_out.tokens.size());
+            t.assert_equal("stream, checkpoints", (size_t) 1, prompt_out.checkpoints.size());
+        }
+
         // same length, other last token: both are kept
         t.assert_true("save other", disk.save(make_cache_state(n_tok, 2, 1000)));
         t.assert_equal("two files", (size_t) 2, disk.get_entries().size());

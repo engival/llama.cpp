@@ -4,6 +4,8 @@
 #include "server-task.h"
 
 #include <filesystem>
+#include <functional>
+#include <iosfwd>
 #include <list>
 #include <memory>
 #include <optional>
@@ -126,20 +128,37 @@ struct server_prompt_cache_disk {
     // the prompt can be saved: long enough, made with the startup lora config (counts the skips)
     bool wants(const server_prompt & prompt);
 
+    // streams one state of `size` bytes between the file and its context, false on error
+    using write_fn = std::function<bool(std::ostream & out, size_t size)>;
+    using read_fn  = std::function<bool(std::istream & in,  size_t size)>;
+
     // removes the saved prompts that are a prefix of this one, then the oldest files if over the limit
+    // the states are written by write_main and write_drft (not called for size 0), they are not copied to RAM
+    // a prompt that is already on disk is only touched, the writers are not called
+    bool save(const server_prompt & prompt, size_t size_main, size_t size_drft, const write_fn & write_main, const write_fn & write_drft);
+
+    // a state that is already in RAM
     bool save(const server_prompt_cache_state & state);
 
-    // loads the saved prompt that shares the longest prefix with the tokens
+    enum load_result {
+        LOAD_NONE,  // no match, or the file could not be used: nothing was restored
+        LOAD_OK,
+        LOAD_ERROR, // the restore failed part way, the slot must be cleared
+    };
+
+    // loads the saved prompt that shares the longest prefix with the tokens: the tokens and checkpoints go to `prompt`,
+    // the states are streamed to read_main and read_drft (empty: there is no draft context)
     // n_prefix_min: the saved prompt must share over min_tokens more tokens than this
     // n_tokens_max: longer saved prompts are skipped
     // f_keep_min: fraction of the slot or RAM prompt kept by the best match so far
-    bool load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state, float f_keep_min = -1.0f);
+    load_result load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min,
+            server_prompt & prompt, const read_fn & read_main, const read_fn & read_drft);
+
+    // same, into RAM; has_drft: the file must have a draft state
+    bool load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state, float f_keep_min = -1.0f, bool has_drft = true);
 
     // same match as load(), but only among the files that are already known: the directory is not accessed
     bool has_better(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min);
-
-    // the prompt is on disk, its file is marked as the most recently used one
-    bool contains(const server_tokens & tokens);
 
     // marks the best match as the most recently used one
     void touch_best(const server_tokens & tokens, size_t n_tokens_max);
@@ -153,7 +172,8 @@ private:
     // the prompts are compared by their tokens in RAM, no file is read
     entry_list::iterator find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min);
 
-    bool read(entry_list::iterator it, server_prompt_cache_state & state);
+    // a file that cannot be read is removed, a file that the context refuses is kept
+    load_result read(entry_list::iterator it, server_prompt & prompt, const read_fn & read_main, const read_fn & read_drft);
 
     entry_list::iterator remove(entry_list::iterator it);
 
@@ -176,6 +196,10 @@ private:
 
 // id of everything that makes a saved state unusable when it changes
 std::string server_prompt_cache_disk_compat(const common_params & params, uint64_t id_tgt, std::optional<uint64_t> id_dft);
+
+// stream the state of a sequence to or from a file, `size` bytes exactly, without a copy of the whole state in RAM
+bool server_state_seq_write(llama_context * ctx, llama_seq_id seq_id, std::ostream & out, size_t size);
+bool server_state_seq_read (llama_context * ctx, llama_seq_id seq_id, std::istream & in,  size_t size);
 
 // <model file stem>-<hash of the model path>: one subdirectory per model, so that models sharing a directory
 // do not evict each other
