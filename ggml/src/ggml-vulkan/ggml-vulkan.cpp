@@ -1465,7 +1465,11 @@ static vk_fa_tuning_params get_fa_tuning_params_coopmat1(const vk_device& device
         (device->vendor_id == VK_VENDOR_ID_AMD && (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4) &&
          // AMD proprietary driver crashes compiling the flip shader
          device->driver_id != vk::DriverId::eAmdProprietary);
-    if (allow_flip && !disable_flip && flip_arch && n_rows >= 64 &&
+    // LOCAL (7900 XTX, wave32): the non-flip shader is 1.15-1.6x faster at hsk >= 256 with GQA <= 8
+    // (Qwen3.8 hs256 GQA6); flip still wins hs64/hs128 (yue2 NAR) and hs256 GQA16.
+    const bool rdna3_w32_noflip = device->architecture == AMD_RDNA3 && result.subgroup_size == 32 &&
+        hsk >= 256 && qk_ratio <= 8 && force_flip == nullptr;
+    if (allow_flip && !disable_flip && !rdna3_w32_noflip && flip_arch && n_rows >= 64 &&
         (result.subgroup_size == 32 || result.subgroup_size == 64) &&
         hsk % 8 == 0 && hsv % 8 == 0 && hsk <= 256 && hsv <= 256 &&
         k_type == v_type && (k_type == GGML_TYPE_F16 || k_type == GGML_TYPE_BF16)) {
