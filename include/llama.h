@@ -967,6 +967,28 @@ extern "C" {
                     llama_seq_id   dest_seq_id,
            llama_state_seq_flags   flags);
 
+    // Streaming variants of llama_state_seq_get_data_ext / llama_state_seq_set_data_ext, with the same byte format
+    // The data goes through the callback in chunks of a few MiB, so the whole state is never held in host memory
+    // A callback returns false on error. LLAMA_STATE_SEQ_FLAGS_ON_DEVICE is not supported
+    // Returns the number of bytes written or read, 0 on error
+    // On a read error the sequence can be partly restored, the caller should clear it
+    typedef bool (*llama_state_write_callback)(void * user_data, const void * src, size_t size);
+    typedef bool (*llama_state_read_callback) (void * user_data,       void * dst, size_t size);
+
+    LLAMA_API size_t llama_state_seq_write_ext(
+            struct llama_context * ctx,
+      llama_state_write_callback   write,
+                            void * user_data,
+                    llama_seq_id   seq_id,
+           llama_state_seq_flags   flags);
+
+    LLAMA_API size_t llama_state_seq_read_ext(
+            struct llama_context * ctx,
+       llama_state_read_callback   read,
+                            void * user_data,
+                    llama_seq_id   dest_seq_id,
+           llama_state_seq_flags   flags);
+
     //
     // Decoding
     //
