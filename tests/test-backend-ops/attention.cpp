@@ -2228,6 +2228,15 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {4, 1}, 4096, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {2, 1}, 512, 3823, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
 
+    // Intel Xe2 routing sweep (local): F16 K/V + mask, where both cm1 and the Xe prefill kernel can run
+    for (auto [hs, nh, gqa] : std::vector<std::array<int64_t, 3>>{ {64, 8, 4}, {96, 8, 4}, {128, 8, 2}, {128, 8, 4}, {256, 4, 6} }) {
+        for (int64_t nb : { 16, 32, 64, 128, 256, 512, 1024, 2048, 4096 }) {
+            for (int64_t kv : { 1024, 4096, 16384 }) {
+                test_cases.emplace_back(new test_flash_attn_ext(hs, hs, nh, {gqa, 1}, kv, nb, true, false, 0, 0, GGML_PREC_UNDEFINED, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
+            }
+        }
+    }
+
     // Sparse flash attention (n_kv_max hint) decode across KV depths.
     // Shapes: 576/512 DeepSeek MLA, 512/512 DeepSeek-V4/GLM-5.2, 256/256 gqa12 Qwen QSA.
     for (int64_t kv : {4096, 16384, 32768}) {
