@@ -9,6 +9,9 @@
 #extension GL_EXT_shared_memory_block : enable
 #extension GL_KHR_shader_subgroup_shuffle : enable
 #extension GL_KHR_shader_subgroup_shuffle_relative : enable
+#ifdef KV_Q8_0
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#endif
 
 layout (local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
@@ -19,6 +22,12 @@ layout (binding = 1) readonly buffer KV4 {f16vec4 data_kv4[];};
 layout (binding = 1) readonly buffer KM2x4 {f16mat2x4 data_km2x4[];};
 layout (binding = 2) readonly buffer V {float16_t data_v[];};
 layout (binding = 2) readonly buffer VV4 {f16vec4 data_vv4[];};
+#ifdef KV_Q8_0
+// q8_0 K/V, strides (nbk1/2/3, nbv1/2/3) count blocks; needs K and V in shared memory (HSK, HSV <= 128)
+struct block_q8_0_xe { float16_t d; int16_t qs[16]; };
+layout (binding = 1) readonly buffer KQ8 {block_q8_0_xe data_kq8[];};
+layout (binding = 2) readonly buffer VQ8 {block_q8_0_xe data_vq8[];};
+#endif
 layout (binding = 3) readonly buffer M {float16_t data_m[];};
 layout (binding = 3) readonly buffer MV2 {f16vec2 data_mv2[];};
 layout (binding = 3) readonly buffer MV4 {f16vec4 data_mv4[];};
@@ -154,6 +163,30 @@ shared shf16v4_alias {
 shared shf16m2x4_alias {
     f16mat2x4 M2x4sh[shmem_size / 16];
 } F16M2x4Poolsh;
+
+#ifdef KV_Q8_0
+// eight K values starting at column 8*col8 of a row, dequantized to f16
+f16mat2x4 load_k8(uint row_blk, uint col8) {
+    const uint b = row_blk + col8 / 4;
+    const uint j = (col8 % 4) * 4;
+    const int w0 = int(data_kq8[b].qs[j]);
+    const int w1 = int(data_kq8[b].qs[j + 1]);
+    const int w2 = int(data_kq8[b].qs[j + 2]);
+    const int w3 = int(data_kq8[b].qs[j + 3]);
+    const float16_t d = data_kq8[b].d;
+    return f16mat2x4(f16vec4(float16_t((w0 << 24) >> 24), float16_t(w0 >> 8), float16_t((w1 << 24) >> 24), float16_t(w1 >> 8)) * d,
+                     f16vec4(float16_t((w2 << 24) >> 24), float16_t(w2 >> 8), float16_t((w3 << 24) >> 24), float16_t(w3 >> 8)) * d);
+}
+
+// four V values starting at column 4*col4 of a row, dequantized to f16
+f16vec4 load_v4(uint row_blk, uint col4) {
+    const uint b = row_blk + col4 / 8;
+    const uint j = (col4 % 8) * 2;
+    const int w0 = int(data_vq8[b].qs[j]);
+    const int w1 = int(data_vq8[b].qs[j + 1]);
+    return f16vec4(float16_t((w0 << 24) >> 24), float16_t(w0 >> 8), float16_t((w1 << 24) >> 24), float16_t(w1 >> 8)) * data_vq8[b].d;
+}
+#endif
 
 void main() {
     const uint lane = gl_SubgroupInvocationID;
@@ -336,7 +369,12 @@ void main() {
             const uint col_idx = flat_offset % (HSK / k_col);
             const uint sh_chunk_c = col_idx % (TK / k_col);
             const uint sh_chunk_r = col_idx / (TK / k_col);
+#ifdef KV_Q8_0
+            // q8_0: k_offset holds the tile row and the 8-column chunk, the block address is built per loop
+            k_offset[idx] = (row_idx << 16) | col_idx;
+#else
             k_offset[idx] = k_base + row_idx * p.nbk1 / k_col + col_idx;
+#endif
             ksh_offset[idx] = (ksh_base + row_idx * TK + sh_chunk_r * TK * step_p) / k_col + sh_chunk_c;
             if (k_boundary_check) {
                 mask_load_k[idx] = row_idx < step_p;
@@ -345,11 +383,28 @@ void main() {
     }
 
     const uint loop_count = (p.nek1 + step_p - 1) / step_p;
+#ifdef KV_Q8_0
+    const uint k_head_blk = batch_k_idx * p.nbk3 + head_k_idx * p.nbk2;
+    const uint v_head_blk = batch_v_idx * p.nbv3 + head_v_idx * p.nbv2;
+#endif
     const uint k_seq_boundary = ((p.nek1 - 1) * p.nbk1 + batch_k_idx * p.nbk3 + head_k_idx * p.nbk2 + HSK) / k_col - 1;
     float Mf = NEG_FLT_MAX_OVER_2;
     float eMf = 0.0f;
     float Lf = 0;
     for (uint loop = 0; loop < loop_count; ++loop) {
+#ifdef KV_Q8_0
+        {
+            [[unroll]] for (uint idx = 0; idx < k_loops; ++idx) {
+                if (!k_boundary_check || mask_load_k[idx]) {
+                    uint tok = loop * step_p + (k_offset[idx] >> 16);
+                    if (seq_boundary_check) {
+                        tok = min(tok, p.nek1 - 1);
+                    }
+                    F16M2x4Poolsh.M2x4sh[ksh_offset[idx]] = load_k8(k_head_blk + tok * p.nbk1, k_offset[idx] & 0xFFFF);
+                }
+            }
+        }
+#else
         if (k_in_shmem) {
             if (k_boundary_check) {
                 [[unroll]] for (uint idx = 0; idx < k_loops; ++idx) {
@@ -382,6 +437,7 @@ void main() {
             }
         }
 
+#endif
         if (mask_in_shmem) {
             if (seq_boundary_check) {
                 [[unroll]] for (uint idx = 0; idx < m_loops; ++idx) {
@@ -599,6 +655,32 @@ void main() {
             Mf = Mnewf;
         }
 
+#ifdef KV_Q8_0
+        if (qk_sg == sg_count || sg >= sg_count - loadv_sg) {
+            // same tile mapping as the f16 out-of-range path: lane_c = token, 4 head dims per load
+            const bool last_loop = seq_boundary_check && loop + 1 == loop_count;
+            [[unroll]] for (uint c = 0; c < tk_sg_reduce; ++c) {
+                const uint tok = loop * step_p + sg_v_c * TK + c * SubGroupSize + lane_c;
+                const bool tok_valid = !last_loop || tok < p.nek1;
+                const uint tok_blk = v_head_blk + min(tok, p.nek1 - 1) * p.nbv1;
+                const uint vsh_tok = vsh_offset + c * SubGroupSize + lane_c + lane_r * 4 * TK;
+                [[unroll]] for (uint r = 0; r < v_loops; ++r) {
+                    const uint dim0 = sg_v_r * TM + r * TM * v_hori_groups;
+                    if (!v_boundary_check || dim0 < HSV) {
+                        [[unroll]] for (uint idx = 0; idx < TM / sg_mat_reduce / 4; ++idx) {
+                            const uint dim = dim0 + 4 * (lane_r + idx * sg_mat_reduce);
+                            const f16vec4 vv4_temp = tok_valid ? load_v4(tok_blk, dim / 4) : f16vec4(0.0f, 0.0f, 0.0f, 0.0f);
+                            const uint vsh_temp_offset = vsh_tok + r * TM * TK * v_hori_groups + idx * sg_mat_reduce * TK * 4;
+                            F16Poolsh.F16sh[vsh_temp_offset + 0 * TK] = vv4_temp.x;
+                            F16Poolsh.F16sh[vsh_temp_offset + 1 * TK] = vv4_temp.y;
+                            F16Poolsh.F16sh[vsh_temp_offset + 2 * TK] = vv4_temp.z;
+                            F16Poolsh.F16sh[vsh_temp_offset + 3 * TK] = vv4_temp.w;
+                        }
+                    }
+                }
+            }
+        }
+#else
         if (v_in_shmem && (qk_sg == sg_count || sg >= sg_count - loadv_sg)) {
             if (seq_boundary_check && loop + 1 == loop_count) {
                 const uint v_global_coord_base = loop * step_p + sg_v_c * TK + lane_c;
@@ -674,6 +756,8 @@ void main() {
                 }
             }
         }
+
+#endif
 
         barrier();
         {

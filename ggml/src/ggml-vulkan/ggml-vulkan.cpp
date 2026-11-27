@@ -3652,6 +3652,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                          xe_fa_params.tm, xe_fa_params.tn, xe_fa_params.prefill_params.q_in_reg, shmem_sz, xe_fa_params.prefill_params.acc_count,
                                          xe_fa_params.prefill_params.pipeline_flag, xe_fa_params.subgroup_size[0], xe_fa_params.prefill_params.gqa_fold,
                                          pipeline_state.bias_bins };
+            if (pipeline_state.kv_q8_0) {
+                ggml_vk_create_pipeline(device, pipelines, "xe_fa_prefill_q8_0", fa_prefill_q8_0_cm1_len, fa_prefill_q8_0_cm1_data, "main", 8, sizeof(vk_xe_fa_push_constants), { xe_fa_params.prefill_params.gqa_fold, xe_fa_params.prefill_params.wg_row / xe_fa_params.prefill_params.gqa_fold, 1 }, sc, 1, false, true, xe_fa_params.subgroup_size[0]);
+                continue;
+            }
             ggml_vk_create_pipeline(device, pipelines, "xe_fa_prefill", fa_prefill_cm1_len, fa_prefill_cm1_data, "main", 8, sizeof(vk_xe_fa_push_constants), { xe_fa_params.prefill_params.gqa_fold, xe_fa_params.prefill_params.wg_row / xe_fa_params.prefill_params.gqa_fold, 1 }, sc, 1, false, true, xe_fa_params.subgroup_size[0]);
         }
     }
@@ -9137,11 +9141,19 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const size_t kv_scratch_ts = kv_raw_strided ? ggml_type_size(k->type) : sizeof(ggml_fp16_t);
     // K and V share one scratch buffer, so the sum must fit in one allocation
     const uint64_t dequant_kv_sz = ((uint64_t)ggml_nelements(k) + (uint64_t)ggml_nelements(v)) * kv_scratch_ts;
+    // Intel xe: the FA kernels read a q8_0 K/V cache directly, so prefill skips the dequant-KV scratch.
+    // The q8_0 prefill kernel keeps K and V in shared memory (HSK, HSV <= 128) and loads K 8 columns per thread.
+    const bool xe_fa_platform = ctx->device->xe_fa_support && ctx->device->properties.deviceID != 0xFD80 && ctx->device->properties.deviceID != 0xFD81;
+    const bool xe_q8_0_kv = xe_fa_platform && k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 &&
+                            q->type == GGML_TYPE_F32 && mask != nullptr && mask->type == GGML_TYPE_F16;
+    const bool xe_q8_0_prefill = xe_q8_0_kv && neq1 > 8 && HSK <= 128 && HSV <= 128 && HSK % 64 == 0 && HSV % 32 == 0 &&
+                                 ggml_get_op_params_f32(dst, 1) == 0.0f && ggml_get_op_params_f32(dst, 2) == 0.0f &&
+                                 ggml_get_op_params_i32(dst, 4) == 0;
     const uint32_t cm2_min_queries = KV >= 8192 ? 512 : 1024;
     const uint32_t cm2_min_reuse = KV >= 8192 ? 4096 : 8192;
     // Query reuse must cover the conversion and synchronization cost.
     const bool cm2_dequant_kv = KV >= 4096 && neq1 >= cm2_min_queries && (uint64_t) neq1 * qk_ratio >= cm2_min_reuse;
-    const bool use_dequant_kv = ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 &&
+    const bool use_dequant_kv = !xe_q8_0_prefill && ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 &&
                                 is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
                                 (uint64_t)ggml_nelements(k) * kv_scratch_ts <= ctx->device->properties.limits.maxStorageBufferRange &&
                                 (uint64_t)ggml_nelements(v) * kv_scratch_ts <= ctx->device->properties.limits.maxStorageBufferRange &&
@@ -9276,10 +9288,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     auto vk_dev = ctx->device.get();
     bool xe_fa_opt = false;
     bool xe_fa_use_2phases = false;
-    bool xe_fa_supported_platform = vk_dev->xe_fa_support && vk_dev->properties.deviceID != 0xFD80 && vk_dev->properties.deviceID != 0xFD81;
-    // the decode kernels can read a q8_0 K/V cache directly
+    bool xe_fa_supported_platform = xe_fa_platform;
     const uint32_t pv_ratio = uint32_t(neq2 / nev2);
-    const bool xe_kv_q8_0 = k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 && neq1 <= 8 && pv_ratio <= 64;
+    const bool xe_kv_q8_0 = xe_q8_0_kv && ((neq1 <= 8 && pv_ratio <= 64) || xe_q8_0_prefill);
     bool xe_fa_supported_usage = neq0 % 32 == 0 && nev0 % 16 == 0 && mask != nullptr && !use_sparse && max_bias == 0.0f && logit_softcap == 0.0f &&
                                  (xe_kv_q8_0 || (tensor_aligned_with(k, 16u) && tensor_aligned_with(v, 16u)));
     bool xe_fa_supported_dtype = q->type == GGML_TYPE_F32 && ((k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16) || xe_kv_q8_0) &&
@@ -9304,6 +9315,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                 prefill_state.unaligned_q = head_stride_q % 8 != 0 || q_stride % 8 != 0 || batch_stride_q % 8 != 0;
                 prefill_state.partial_row_mask = neq1 > nem1;
                 prefill_state.multi_head_mask = nem2 > 1;
+                prefill_state.kv_q8_0 = xe_kv_q8_0;
                 xe_fa_params = get_xe_fa_tuning_params(vk_dev, prefill_state, true);
                 if (xe_fa_params.shmem_sz <= vk_dev->properties.limits.maxComputeSharedMemorySize) {
                     auto& xe_fa_pipelines = ctx->device->pipeline_xe_fa_prefill;
