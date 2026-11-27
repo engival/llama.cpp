@@ -33,6 +33,7 @@ layout (binding = 3) readonly buffer MV2 {f16vec2 data_mv2[];};
 layout (binding = 3) readonly buffer MV4 {f16vec4 data_mv4[];};
 layout (binding = 4) readonly buffer S {float data_s[];};
 layout (binding = 5) buffer OV4 {vec4 data_ov4[];};
+layout (binding = 5) buffer OF32 {float F32OPool[];};
 layout (binding = 6) readonly buffer BT {float data_bias_table[];};
 layout (binding = 7) readonly buffer BI {int data_bias_idx[];};
 
@@ -85,6 +86,9 @@ layout (constant_id = 15) const uint BiasBins = 0;
 #define PARTIAL_ROW_MASK_BIT (1 << 2)
 #define INTEL_GPU_BIT (1 << 3)
 #define SINK_ENABLE_BIT (1 << 16)
+// split-KV: p.flag bits 0..15 = step_p loops per split (0 = no split), gl_WorkGroupID.z = split * neq3 + batch.
+// Each split writes unnormalized O plus L/M in the layout flash_attn_split_k_reduce reads.
+#define SPLIT_LOOPS_MASK 0xFFFFu
 
 const bool aligned_q_stride = (Flags & UNALIGNED_Q_STRIDE_BIT) == 0;
 const bool seq_boundary_check = (Flags & UNALIGNED_SEQ_LEN_BIT) != 0;
@@ -165,17 +169,21 @@ shared shf16m2x4_alias {
 } F16M2x4Poolsh;
 
 #ifdef KV_Q8_0
-// eight K values starting at column 8*col8 of a row, dequantized to f16
-f16mat2x4 load_k8(uint row_blk, uint col8) {
+// eight K values starting at column 8*col8 of a row: load raw, dequantize at the shared memory store
+// so the loads of the next tile can start before the math of the current tile
+struct k8_raw { i16vec4 q; float16_t d; };
+k8_raw load_k8(uint row_blk, uint col8) {
     const uint b = row_blk + col8 / 4;
     const uint j = (col8 % 4) * 4;
-    const int w0 = int(data_kq8[b].qs[j]);
-    const int w1 = int(data_kq8[b].qs[j + 1]);
-    const int w2 = int(data_kq8[b].qs[j + 2]);
-    const int w3 = int(data_kq8[b].qs[j + 3]);
-    const float16_t d = data_kq8[b].d;
-    return f16mat2x4(f16vec4(float16_t((w0 << 24) >> 24), float16_t(w0 >> 8), float16_t((w1 << 24) >> 24), float16_t(w1 >> 8)) * d,
-                     f16vec4(float16_t((w2 << 24) >> 24), float16_t(w2 >> 8), float16_t((w3 << 24) >> 24), float16_t(w3 >> 8)) * d);
+    k8_raw r;
+    r.q = i16vec4(data_kq8[b].qs[j], data_kq8[b].qs[j + 1], data_kq8[b].qs[j + 2], data_kq8[b].qs[j + 3]);
+    r.d = data_kq8[b].d;
+    return r;
+}
+f16mat2x4 dequant_k8(k8_raw r) {
+    const ivec4 w = ivec4(r.q);
+    return f16mat2x4(f16vec4(float16_t((w.x << 24) >> 24), float16_t(w.x >> 8), float16_t((w.y << 24) >> 24), float16_t(w.y >> 8)) * r.d,
+                     f16vec4(float16_t((w.z << 24) >> 24), float16_t(w.z >> 8), float16_t((w.w << 24) >> 24), float16_t(w.w >> 8)) * r.d);
 }
 
 // four V values starting at column 4*col4 of a row, dequantized to f16
@@ -200,7 +208,9 @@ void main() {
     const uint batch_v_ratio = p.neq3 / p.nev3;
     const uint head_mask_idx = head_q_idx % p.nem2;
     const uint out_r = gl_WorkGroupID.y;
-    const uint batch_idx = gl_WorkGroupID.z;
+    const uint split_loops = p.flag & SPLIT_LOOPS_MASK;
+    const uint batch_idx = gl_WorkGroupID.z % p.neq3;
+    const uint split_idx = gl_WorkGroupID.z / p.neq3;
     const uint batch_k_idx = batch_idx / batch_k_ratio;
     const uint batch_v_idx = batch_idx / batch_v_ratio;
     const uint batch_mask_idx = batch_idx % p.nem3;
@@ -383,6 +393,26 @@ void main() {
     }
 
     const uint loop_count = (p.nek1 + step_p - 1) / step_p;
+    const uint loop_begin = split_loops != 0 ? split_idx * split_loops : 0;
+    const uint loop_end = split_loops != 0 ? min(loop_begin + split_loops, loop_count) : loop_count;
+    if (loop_begin != 0) {
+        // advance every per-loop pointer to this split's first loop (each loop covers step_p keys)
+        uint m_unit = 1;
+        if (mask_in_shmem) {
+            m_unit = seq_boundary_check ? 1 : (m_loops % 4 == 0) ? 4 : (m_loops % 2 == 0) ? 2 : 1;
+        } else {
+            m_unit = seq_boundary_check ? 1 : 4;
+        }
+        m_offset += loop_begin * step_p / m_unit;
+        v_offset += loop_begin * step_p * p.nbv1;
+#ifndef KV_Q8_0
+        if (k_in_shmem) {
+            [[unroll]] for (uint idx = 0; idx < k_loops; ++idx) {
+                k_offset[idx] += loop_begin * step_p * p.nbk1 / k_col;
+            }
+        }
+#endif
+    }
 #ifdef KV_Q8_0
     const uint k_head_blk = batch_k_idx * p.nbk3 + head_k_idx * p.nbk2;
     const uint v_head_blk = batch_v_idx * p.nbv3 + head_v_idx * p.nbv2;
@@ -391,16 +421,28 @@ void main() {
     float Mf = NEG_FLT_MAX_OVER_2;
     float eMf = 0.0f;
     float Lf = 0;
-    for (uint loop = 0; loop < loop_count; ++loop) {
+#ifdef KV_Q8_0
+    // K tile for loop_begin, then each iteration prefetches the next one into registers
+    k8_raw k_next[k_loops];
+    [[unroll]] for (uint idx = 0; idx < k_loops; ++idx) {
+        if (!k_boundary_check || mask_load_k[idx]) {
+            k_next[idx] = load_k8(k_head_blk + min(loop_begin * step_p + (k_offset[idx] >> 16), p.nek1 - 1) * p.nbk1, k_offset[idx] & 0xFFFF);
+        }
+    }
+#endif
+    for (uint loop = loop_begin; loop < loop_end; ++loop) {
 #ifdef KV_Q8_0
         {
             [[unroll]] for (uint idx = 0; idx < k_loops; ++idx) {
                 if (!k_boundary_check || mask_load_k[idx]) {
-                    uint tok = loop * step_p + (k_offset[idx] >> 16);
-                    if (seq_boundary_check) {
-                        tok = min(tok, p.nek1 - 1);
+                    F16M2x4Poolsh.M2x4sh[ksh_offset[idx]] = dequant_k8(k_next[idx]);
+                }
+            }
+            if (loop + 1 < loop_end) {
+                [[unroll]] for (uint idx = 0; idx < k_loops; ++idx) {
+                    if (!k_boundary_check || mask_load_k[idx]) {
+                        k_next[idx] = load_k8(k_head_blk + min((loop + 1) * step_p + (k_offset[idx] >> 16), p.nek1 - 1) * p.nbk1, k_offset[idx] & 0xFFFF);
                     }
-                    F16M2x4Poolsh.M2x4sh[ksh_offset[idx]] = load_k8(k_head_blk + tok * p.nbk1, k_offset[idx] & 0xFFFF);
                 }
             }
         }
@@ -891,6 +933,29 @@ void main() {
     Mf = F32Poolsh.F32sh[sg_o_r * TN + lane_c];
     Lf = F32Poolsh.F32sh[qk_sg * TN + sg_o_r * TN + lane_c];
 
+    const uint sg_out_r = out_r * folded_row_wg + sg_o_r_row * TN + lane_c;
+    if (split_loops != 0) {
+        // dst layout [HSV, neq2, neq1, neq3] with the row index replaced by split_idx + k_num * (row + neq1 * batch)
+        const uint k_num = (loop_count + split_loops - 1) / split_loops;
+        const uint head = head_q_idx * gqa_fold + sg_o_r_h;
+        const uint split_row = split_idx + k_num * (sg_out_r + p.neq1 * batch_idx);
+        if (sg_out_r < p.neq1) {
+            const uint o_split = (split_row * o_dim + head * HSV + sg_o_c * Bc) / 4 + lane_r;
+            [[unroll]] for (uint o_chunk = 0; o_chunk < Bc / sg_mat_reduce / 4; ++o_chunk) {
+                const uint out_c = sg_mat_reduce * 4 * o_chunk + sg_o_c * Bc + lane_r;
+                if (out_c < HSV) {
+                    data_ov4[o_split + o_chunk * sg_mat_reduce] = vec4(Of[4 * o_chunk], Of[4 * o_chunk + 1], Of[4 * o_chunk + 2], Of[4 * o_chunk + 3]);
+                }
+            }
+            if (sg_o_c == 0 && lane_r == 0) {
+                const uint lm = o_dim * p.neq1 * p.neq3 * k_num + p.neq2 * 2 * split_row + head;
+                F32OPool[lm] = Lf;
+                F32OPool[lm + p.neq2] = Mf;
+            }
+        }
+        return;
+    }
+
     float Lfrcp;
     if ((p.flag & SINK_ENABLE_BIT) != 0) {
         float sink_emf = Mf - sink;
@@ -908,7 +973,6 @@ void main() {
         Of[out_c] *= Lfrcp;
     }
 
-    const uint sg_out_r = out_r * folded_row_wg + sg_o_r_row * TN + lane_c;
     [[unroll]] for (uint o_chunk = 0; o_chunk < Bc / sg_mat_reduce / 4; ++o_chunk) {
         const uint out_c = sg_mat_reduce * 4 * o_chunk + sg_o_c * Bc + lane_r;
         if (sg_out_r < p.neq1 && out_c < HSV) {
