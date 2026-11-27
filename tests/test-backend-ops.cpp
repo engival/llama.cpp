@@ -14927,6 +14927,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                                                         type, type, {0, 2, 1, 3}, false, false, 0, 0, 24));
         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 5000, 64, true, true, 0, 0, GGML_PREC_F32,
                                                         type, type, {0, 2, 1, 3}, false, false, 0, 0, 1));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 5000, 1, true, true, 0, 0, GGML_PREC_F32,
+                                                        type, type, {0, 2, 1, 3}, false, false, 0, 0, 1));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 8192, 3, true, false, 0, 0, GGML_PREC_F32,
+                                                        type, type, {0, 2, 1, 3}, false, false, 0, 0, 24));
     }
     // indexed bias over a q8_0 cache: decode, small and large batches, long enough to split the keys
     for (int64_t nb : {1, 4, 13, 512}) {
