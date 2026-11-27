@@ -8,11 +8,20 @@
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #extension GL_KHR_cooperative_matrix : enable
 #extension GL_EXT_shared_memory_block : enable
+#ifdef KV_Q8_0
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#endif
 
 layout (local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) readonly buffer Q {float16_t data_q[];};
+#ifdef KV_Q8_0
+// q8_0 K, strides (nbk1/2/3) count blocks
+struct block_q8_0_xe { float16_t d; int16_t qs[16]; };
+layout (binding = 1) readonly buffer KQ8 {block_q8_0_xe data_kq8[];};
+#else
 layout (binding = 1) readonly buffer KV4 {f16vec4 data_kv4[];};
+#endif
 layout (binding = 2) readonly buffer M {float16_t data_m[];};
 layout (binding = 3) buffer P {float16_t data_p[];};
 layout (binding = 4) buffer MAX {float data_max[];};
@@ -90,6 +99,17 @@ shared shf16v4_alias {
     f16vec4 F16V4sh[ksh_size / 4];
 } F16V4Poolsh;
 
+#ifdef KV_Q8_0
+// four K values starting at column 4*col4 of a row, dequantized to f16
+f16vec4 load_k4(uint row_blk, uint col4) {
+    const uint b = row_blk + col4 / 8;
+    const uint j = (col4 % 8) * 2;
+    const int w0 = int(data_kq8[b].qs[j]);
+    const int w1 = int(data_kq8[b].qs[j + 1]);
+    return f16vec4(float16_t((w0 << 24) >> 24), float16_t(w0 >> 8), float16_t((w1 << 24) >> 24), float16_t(w1 >> 8)) * data_kq8[b].d;
+}
+#endif
+
 void main() {
     const uint lane = gl_SubgroupInvocationID;
     const uint head_k_idx = gl_WorkGroupID.x % p.nek2;
@@ -117,7 +137,11 @@ void main() {
     const uint pvsh_load_offset = sg * warp_o_row * p_reduce + lane;
     const uint mask_base = p_idx * p_reduce + lane;
     const uint k_seq_boundary = ((p.nek1 - 1) * k_dim + batch_k_idx * p.nbk3 + head_k_idx * p.nbk2 + HSK) / 4 - 1;
+#ifdef KV_Q8_0
+    const uint k_head_base = batch_k_idx * p.nbk3 + head_k_idx * p.nbk2;
+#else
     const uint k_head_base = (batch_k_idx * p.nbk3 + head_k_idx * p.nbk2) / 4;
+#endif
     const float NEG_FLT_MAX_OVER_2 = uintBitsToFloat(0xFEFFFFFF);
 
     float Maskf[p_reduce / SubGroupSize];
@@ -155,10 +179,15 @@ void main() {
             const uint col_idx = flat_offset % hsk_v4;
             const uint sh_chunk_c = col_idx % slm_col_chunk;
             const uint sh_chunk_r = col_idx / slm_col_chunk;
+            const uint ksh_offset = (row_idx * TK + sh_chunk_r * TK * p_per_loop) / 4 + sh_chunk_c;
+#ifdef KV_Q8_0
+            const uint k_row = min(p_idx * p_reduce + row_idx, p.nek1 - 1);
+            F16V4Poolsh.F16V4sh[ksh_offset] = load_k4(k_head_base + k_row * k_dim, col_idx);
+#else
             uint k_offset = k_base + row_idx * k_dim / 4 + col_idx;
             k_offset = min(k_offset, k_seq_boundary);
-            const uint ksh_offset = (row_idx * TK + sh_chunk_r * TK * p_per_loop) / 4 + sh_chunk_c;
             F16V4Poolsh.F16V4sh[ksh_offset] = data_kv4[k_offset];
+#endif
         }
     }
 
@@ -171,9 +200,14 @@ void main() {
                     const uint flat_offset = idx * WorkGroupSize + wg_lane;
                     const uint row_idx = flat_offset / hsk_v4 + (pl + 1) * p_per_loop;
                     const uint col_idx = flat_offset % hsk_v4;
+#ifdef KV_Q8_0
+                    const uint k_row = min(p_idx * p_reduce + row_idx, p.nek1 - 1);
+                    kv4_temp[idx] = load_k4(k_head_base + k_row * k_dim, col_idx);
+#else
                     uint k_offset = k_base + row_idx * k_dim / 4 + col_idx;
                     k_offset = min(k_offset, k_seq_boundary);
                     kv4_temp[idx] = data_kv4[k_offset];
+#endif
                 }
             }
         }
@@ -195,14 +229,21 @@ void main() {
                         coopMatLoad(KMat[c], F16Poolsh.F16sh, coord, TK, gl_CooperativeMatrixLayoutRowMajor);
                     } else {
                         const uint k_base_row = (c * TM + pl * pmat_count * TM + p_idx * p_reduce);
+#ifndef KV_Q8_0
                         const uint kv4_base_offset = k_head_base + k_base_row * p.nbk1 / 4 + loop * TK / 4;
+#endif
                         [[unroll]] for (uint idx = 0; idx < TM * TK / 4 / SubGroupSize; ++idx) {
                             const uint flat_offset = idx * SubGroupSize + lane;
                             const uint row_idx = flat_offset / (TK / 4);
                             const uint col_idx = flat_offset % (TK / 4);
-                            const uint k_temp_offset = kv4_base_offset + row_idx * p.nbk1 / 4 + col_idx;
                             const uint ksh_temp_offset = sg * TM * TK / 4 + idx * SubGroupSize + lane;
+#ifdef KV_Q8_0
+                            f16vec4 kv4_temp = (k_base_row + row_idx) < p.nek1 ?
+                                load_k4(k_head_base + (k_base_row + row_idx) * p.nbk1, loop * TK / 4 + col_idx) : f16vec4(0.0f, 0.0f, 0.0f, 0.0f);
+#else
+                            const uint k_temp_offset = kv4_base_offset + row_idx * p.nbk1 / 4 + col_idx;
                             f16vec4 kv4_temp = (k_base_row + row_idx) < p.nek1 ? data_kv4[k_temp_offset] : f16vec4(0.0f, 0.0f, 0.0f, 0.0f);
+#endif
                             F16V4Poolsh.F16V4sh[ksh_temp_offset] = kv4_temp;
                         }
 

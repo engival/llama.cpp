@@ -8,12 +8,21 @@
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #extension GL_KHR_cooperative_matrix : enable
 #extension GL_EXT_shared_memory_block : enable
+#ifdef KV_Q8_0
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#endif
 
 layout (local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) readonly buffer PV4 {f16vec4 data_pv4[];};
+#ifdef KV_Q8_0
+// q8_0 V, strides (nbv1/2/3) count blocks
+struct block_q8_0_xe { float16_t d; int16_t qs[16]; };
+layout (binding = 1) readonly buffer VQ8 {block_q8_0_xe data_vq8[];};
+#else
 layout (binding = 1) readonly buffer V {float16_t data_v[];};
 layout (binding = 1) readonly buffer VV4 {f16vec4 data_vv4[];};
+#endif
 layout (binding = 2) readonly buffer MAX {float data_max[];};
 layout (binding = 3) readonly buffer S {float data_s[];};
 layout (binding = 4) buffer OV4 {vec4 data_ov4[];};
@@ -105,9 +114,27 @@ shared shf16_alias {
     float16_t F16sh[SLM_POOL_SIZE_GLOBAL_MAX * 2 + SLM_POOL_SIZE_SOFTMAX_SUM * 2 + SLM_POOL_SIZE_MAX * 2 * 2 + psh_size * 2];
 } F16Poolsh;
 
+#ifdef KV_Q8_0
+// dequantized V tile per subgroup (TK tokens x Bc columns), placed after the P ping-pong buffers
+const uint vq_stage_base = (psh_base + 2 * psh_size) / 4;
+const uint vq_stage_sg = TK * Bc / 4;
+shared shf16v4_alias {
+    f16vec4 F16V4sh[vq_stage_base + sg_count * vq_stage_sg];
+} F16V4Poolsh;
+
+// four V values starting at column 4*col4 of a row, dequantized to f16
+f16vec4 load_v4(uint row_blk, uint col4) {
+    const uint b = row_blk + col4 / 8;
+    const uint j = (col4 % 8) * 2;
+    const int w0 = int(data_vq8[b].qs[j]);
+    const int w1 = int(data_vq8[b].qs[j + 1]);
+    return f16vec4(float16_t((w0 << 24) >> 24), float16_t(w0 >> 8), float16_t((w1 << 24) >> 24), float16_t(w1 >> 8)) * data_vq8[b].d;
+}
+#else
 shared shf16v4_alias {
     f16vec4 F16V4sh[(SLM_POOL_SIZE_GLOBAL_MAX + SLM_POOL_SIZE_SOFTMAX_SUM + SLM_POOL_SIZE_MAX * 2) / 2 + SLM_POOL_SIZE_OOB_STAGING];
 } F16V4Poolsh;
+#endif
 
 void main() {
     const uint lane = gl_SubgroupInvocationID;
@@ -131,6 +158,10 @@ void main() {
     const float NEG_FLT_MAX_OVER_2 = uintBitsToFloat(0xFEFFFFFF);
     const float POS_FLT_MAX_OVER_2 = uintBitsToFloat(0x7EFFFFFF);
     uint v_offset = v_base;
+#ifdef KV_Q8_0
+    const uint v_head_blk = batch_v_idx * p.nbv3 + head_v_idx * p.nbv2;
+    const uint v_col4 = v_idx * Bc / 4;
+#endif
 
     coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> OMat[omat_row][omat_col];
     f16vec4 pv4_temp[p_loops];
@@ -292,9 +323,28 @@ void main() {
         {
             const uint coord_p = psh_base + sh_pingpong_load * psh_size + sg * TK;
             coopmat<float16_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> VMat[omat_col];
+#ifdef KV_Q8_0
+            {
+                // row = token, Bc/4 vec4 per token; every token here is in range
+                const uint tok0 = loop * p_per_loop + sg * TK;
+                const uint vsh = vq_stage_base + sg * vq_stage_sg;
+                subgroupBarrier();
+                [[unroll]] for (uint idx = 0; idx < vq_stage_sg / SubGroupSize; ++idx) {
+                    const uint vv4_idx = idx * SubGroupSize + lane;
+                    const uint row_idx = vv4_idx / (Bc / 4);
+                    const uint col_idx = vv4_idx % (Bc / 4);
+                    F16V4Poolsh.F16V4sh[vsh + vv4_idx] = load_v4(v_head_blk + (tok0 + row_idx) * p.nbv1, v_col4 + col_idx);
+                }
+                subgroupBarrier();
+                [[unroll]] for (uint c = 0; c < omat_col; ++c) {
+                    coopMatLoad(VMat[c], F16V4Poolsh.F16V4sh, vsh + c * TM / 4, Bc / 4, gl_CooperativeMatrixLayoutColumnMajor);
+                }
+            }
+#else
             [[unroll]] for (uint c = 0; c < omat_col; ++c) {
                 coopMatLoad(VMat[c], data_v, v_offset + TM * c, v_dim, gl_CooperativeMatrixLayoutColumnMajor);
             }
+#endif
             [[unroll]] for (uint r = 0; r < omat_row; ++r) {
                 coopmat<float16_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> PMat;
                 coopMatLoad(PMat, F16Poolsh.F16sh, coord_p + r * TN * p_per_loop, p_per_loop, gl_CooperativeMatrixLayoutColumnMajor);
@@ -346,7 +396,12 @@ void main() {
                 const uint col_idx = vv4_idx % (TM / 4);
                 const uint vv4_offset = v_global_offset + row_idx * p.nbv1 / 4 + c * TM / 4 + col_idx;
 
+#ifdef KV_Q8_0
+                f16vec4 vv4_temp = (v_global_coord_base + row_idx < p.nek1) ?
+                    load_v4(v_head_blk + (v_global_coord_base + row_idx) * p.nbv1, v_col4 + c * TM / 4 + col_idx) : f16vec4(0.0f, 0.0f, 0.0f, 0.0f);
+#else
                 f16vec4 vv4_temp = (v_global_coord_base + row_idx < p.nek1) ? data_vv4[vv4_offset] : f16vec4(0.0f, 0.0f, 0.0f, 0.0f);
+#endif
                 F16V4Poolsh.F16V4sh[vv4sh_base + vv4_idx] = vv4_temp;
             }
 

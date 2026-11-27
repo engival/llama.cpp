@@ -14911,6 +14911,28 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, 1100, 256, 2, 33, false, true, GGML_TYPE_F16, 0.0f, false, true));
     test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 3, 1100,   7, 2, 33, false, true, GGML_TYPE_Q8_0));
+    // xe FA: 24 Q heads over 8 K/V heads, llama cache layout, q8_0 and f16 K/V, per-head and shared masks
+    for (ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
+        for (int64_t kv : {256, 1000, 4096}) {
+            for (int64_t nb : {1, 3, 8, 13, 64}) {
+                for (int64_t mh : {24, 1}) {
+                    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32,
+                                                                    type, type, {0, 2, 1, 3}, false, false, 0, 0, mh));
+                }
+            }
+        }
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 2000, 512, true, false, 0, 0, GGML_PREC_F32,
+                                                        type, type, {0, 2, 1, 3}, false, false, 0, 0, 1));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 1000, 1, true, true, 0, 0, GGML_PREC_F32,
+                                                        type, type, {0, 2, 1, 3}, false, false, 0, 0, 24));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 5000, 64, true, true, 0, 0, GGML_PREC_F32,
+                                                        type, type, {0, 2, 1, 3}, false, false, 0, 0, 1));
+    }
+    // indexed bias over a q8_0 cache: decode, small and large batches, long enough to split the keys
+    for (int64_t nb : {1, 4, 13, 512}) {
+        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, 4096, nb, 1, 1025, false, true, GGML_TYPE_Q8_0));
+        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, 5000, nb, 1, 1025, false, true, GGML_TYPE_Q8_0, 0.0f, false, true));
+    }
 
     // sparse mask with large batch size
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
