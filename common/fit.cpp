@@ -411,6 +411,20 @@ static void common_params_fit_impl(
         }
     }
 
+    const bool has_layer_devices = mparams->layer_devices && mparams->layer_devices[0].dev;
+    if (has_layer_devices) {
+        LOG_INF("%s: --layer-device given: layers stay where the map puts them, projected use [MiB]:\n", __func__);
+        for (size_t id = 0; id < nd; id++) {
+            const llama_device_memory_data & dmd = dmds_full[id];
+            LOG_INF("%s:   - %s: model %6zu, context %6zu, compute %6zu, total %6zu of %6" PRId64 " free\n",
+                __func__, dev_names[id].c_str(), dmd.mb.model/MiB, dmd.mb.context/MiB, dmd.mb.compute/MiB,
+                dmd.mb.total()/MiB, dmd.free/MiB);
+        }
+        const llama_device_memory_data & dmd_host = dmds_full.back();
+        LOG_INF("%s:   - Host: model %6zu, context %6zu, compute %6zu\n",
+            __func__, dmd_host.mb.model/MiB, dmd_host.mb.context/MiB, dmd_host.mb.compute/MiB);
+    }
+
     int64_t sum_free            = 0;
     int64_t sum_projected_free  = 0;
     int64_t sum_projected_used  = 0;
@@ -564,6 +578,9 @@ static void common_params_fit_impl(
         throw common_params_fit_exception("was unable to fit model into system memory by reducing context, abort");
     }
 
+    if (has_layer_devices) {
+        throw common_params_fit_exception("layers placed by --layer-device are not moved, abort");
+    }
     if (mparams->n_gpu_layers != default_mparams.n_gpu_layers) {
         throw common_params_fit_exception("n_gpu_layers already set by user to " + std::to_string(mparams->n_gpu_layers) + ", abort");
     }

@@ -2183,6 +2183,13 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
         mparams.tensor_buft_overrides = params.tensor_buft_overrides.data();
     }
 
+    if (params.layer_devices.empty()) {
+        mparams.layer_devices = NULL;
+    } else {
+        GGML_ASSERT(params.layer_devices.back().dev == nullptr && "layer devices not terminated with a null device");
+        mparams.layer_devices = params.layer_devices.data();
+    }
+
     mparams.progress_callback           = params.load_progress_callback;
     mparams.progress_callback_user_data = params.load_progress_callback_user_data;
     mparams.no_alloc                    = params.no_alloc;

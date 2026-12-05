@@ -260,6 +260,54 @@ static void parse_tensor_buffer_overrides(const std::string & value, std::vector
     }
 }
 
+// --layer-device <range>=<device>,...  range: a-b, a- (through the last layer and the output), a, or out
+static void parse_layer_devices(const std::string & value, std::vector<llama_model_layer_device> & layer_devices) {
+    ggml_backend_load_all();
+
+    auto parse_layer = [](const std::string & s) -> int32_t {
+        size_t n = 0;
+        int v = -1;
+        try {
+            v = std::stoi(s, &n);
+        } catch (const std::exception &) {
+            n = 0;
+        }
+        if (s.empty() || n != s.size() || v < 0) {
+            throw std::invalid_argument(string_format("--layer-device: '%s' is not a layer index", s.c_str()));
+        }
+        return v;
+    };
+
+    for (const auto & item : string_split<std::string>(value, ',')) {
+        const size_t pos = item.find('=');
+        if (pos == std::string::npos) {
+            throw std::invalid_argument(string_format("--layer-device: expected <range>=<device>, got '%s'", item.c_str()));
+        }
+        const std::string range = item.substr(0, pos);
+        const std::string name  = item.substr(pos + 1);
+
+        ggml_backend_dev_t dev = ggml_backend_dev_by_name(name.c_str());
+        if (!dev) {
+            throw std::invalid_argument(string_format("--layer-device: unknown device '%s' (see --list-devices, or CPU)", name.c_str()));
+        }
+
+        llama_model_layer_device ld = { LLAMA_LAYER_DEVICE_OUTPUT, LLAMA_LAYER_DEVICE_OUTPUT, dev };
+        if (range != "out") {
+            const size_t dash = range.find('-');
+            if (dash == std::string::npos) {
+                ld.il_first = ld.il_last = parse_layer(range);
+            } else {
+                ld.il_first = parse_layer(range.substr(0, dash));
+                ld.il_last  = dash + 1 == range.size() ? -1 : parse_layer(range.substr(dash + 1));
+                if (ld.il_last >= 0 && ld.il_last < ld.il_first) {
+                    throw std::invalid_argument(string_format("--layer-device: empty range '%s'", range.c_str()));
+                }
+            }
+        }
+        layer_devices.push_back(ld);
+    }
+}
+
 static std::string clean_file_name(const std::string & fname) {
     std::string clean_fname = fname;
     string_replace_all(clean_fname, "\\", "_");
@@ -966,6 +1014,13 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     if ((!params.server_tools.empty() || mcp_enabled || params.ui_mcp_proxy) && !params.cors_origins_explicit) {
         LOG_WRN("server tools, MCP servers or MCP proxy are enabled, using localhost as default CORS origin (change via --cors-origins)\n");
         params.cors_origins = "localhost";
+    }
+
+    if (!params.layer_devices.empty()) {
+        if (params.split_mode != LLAMA_SPLIT_MODE_LAYER) {
+            throw std::invalid_argument("error: --layer-device requires --split-mode layer\n");
+        }
+        params.layer_devices.push_back({ 0, 0, nullptr });
     }
 
     // pad tensor_buft_overrides for llama_params_fit:
@@ -2792,6 +2847,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             parse_tensor_buffer_overrides(value, params.tensor_buft_overrides);
         }
     ).set_env("LLAMA_ARG_OVERRIDE_TENSOR"));
+    add_opt(common_arg(
+        {"--layer-device"}, "<range>=<device>,...",
+        "place layers on devices, any order, on top of -ngl/-ts (split mode 'layer' only); weights, KV cache and\n"
+        "recurrent state of a layer follow it. range: a-b, a (one layer), a- (through the last layer and the output),\n"
+        "out (the output layer); device: a name from --list-devices, or CPU. Later entries win.\n"
+        "e.g. --layer-device 0-11=Vulkan1,12-27=Vulkan0,28-=Vulkan1",
+        [](common_params & params, const std::string & value) {
+            parse_layer_devices(value, params.layer_devices);
+        }
+    ).set_env("LLAMA_ARG_LAYER_DEVICE"));
     add_opt(common_arg(
         {"-cmoe", "--cpu-moe"},
         "keep all Mixture of Experts (MoE) weights in the CPU",

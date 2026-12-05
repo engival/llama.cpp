@@ -1509,6 +1509,10 @@ struct llama_model::impl {
 
     bool has_tensor_overrides;
 
+    bool has_layer_devices        = false;
+    bool layer_devices_on_cpu     = false; // some layer or the output is on the CPU
+    bool layer_devices_contiguous = true;  // each device holds one contiguous run
+
     std::vector<float> tensor_split_owned;
 };
 
@@ -1875,6 +1879,85 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
     prec_policy.load(ml, *this);
 }
 
+void llama_model_base::apply_layer_devices(ggml_backend_dev_t cpu_dev) {
+    const int n_layer_all = hparams.n_layer_all;
+
+    if (params.split_mode != LLAMA_SPLIT_MODE_LAYER) {
+        throw std::runtime_error("--layer-device requires split mode 'layer'");
+    }
+
+    auto resolve = [&](ggml_backend_dev_t dev) -> llama_model::impl::layer_dev {
+        if (dev == cpu_dev) {
+            return {cpu_dev, &pimpl->cpu_buft_list};
+        }
+        auto it = pimpl->gpu_buft_list.find(dev);
+        if (it == pimpl->gpu_buft_list.end()) {
+            throw std::runtime_error(format("--layer-device: %s is neither the CPU nor one of the model's devices (see -dev)",
+                    ggml_backend_dev_name(dev)));
+        }
+        return {dev, &it->second};
+    };
+
+    // later entries win over earlier ones; layers not named keep what -ngl/-ts gave them
+    for (const llama_model_layer_device * ld = params.layer_devices; ld->dev != nullptr; ++ld) {
+        const auto target = resolve(ld->dev);
+        if (ld->il_first == LLAMA_LAYER_DEVICE_OUTPUT) {
+            pimpl->dev_output = target;
+            continue;
+        }
+        const int il_last = ld->il_last < 0 ? n_layer_all - 1 : ld->il_last;
+        if (ld->il_first < 0 || ld->il_first > il_last || il_last >= n_layer_all) {
+            throw std::runtime_error(format("--layer-device: layer range %d-%d is outside the model's layers 0-%d",
+                    ld->il_first, il_last, n_layer_all - 1));
+        }
+        for (int il = ld->il_first; il <= il_last; ++il) {
+            pimpl->dev_layer[il] = target;
+        }
+        if (ld->il_last < 0) {
+            // an open range ("a-") runs through the output layer, as -ts does
+            pimpl->dev_output = target;
+        }
+    }
+
+    // log the final map, one line per run of equal devices (index n_layer_all = the output layer),
+    // and note whether anything is left on the CPU and whether a device holds more than one run
+    pimpl->has_layer_devices        = true;
+    pimpl->layer_devices_on_cpu     = false;
+    pimpl->layer_devices_contiguous = true;
+
+    std::vector<ggml_backend_dev_t> seen;
+    int il_run = 0;
+    for (int il = 0; il <= n_layer_all; ++il) {
+        ggml_backend_dev_t dev = il < n_layer_all ? pimpl->dev_layer[il].dev : pimpl->dev_output.dev;
+        const bool run_ends = il == n_layer_all || (il + 1 < n_layer_all ? pimpl->dev_layer[il + 1].dev : pimpl->dev_output.dev) != dev;
+        if (!run_ends) {
+            continue;
+        }
+
+        std::string what;
+        if (il_run < n_layer_all) {
+            const int il_end = std::min(il, n_layer_all - 1);
+            what = il_end == il_run ? format("layer %d", il_run) : format("layers %d-%d", il_run, il_end);
+            if (il == n_layer_all) {
+                what += " + output";
+            }
+        } else {
+            what = "output";
+        }
+        LLAMA_LOG_INFO("%s: layer device map: %-22s -> %s (%s)\n", __func__, what.c_str(),
+                ggml_backend_dev_name(dev), ggml_backend_dev_description(dev));
+
+        if (dev == cpu_dev) {
+            pimpl->layer_devices_on_cpu = true;
+        }
+        if (std::find(seen.begin(), seen.end(), dev) != seen.end()) {
+            pimpl->layer_devices_contiguous = false;
+        }
+        seen.push_back(dev);
+        il_run = il + 1;
+    }
+}
+
 bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const auto & split_mode   = params.split_mode;
     const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
@@ -1990,6 +2073,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     // assign the output layer
     pimpl->dev_output = get_layer_buft_list(n_layer_all);
+
+    // --layer-device: per-layer devices on top of the -ngl/-ts split; weights, KV and recurrent state all follow dev_layer
+    if (params.layer_devices && params.layer_devices[0].dev) {
+        apply_layer_devices(cpu_dev);
+    }
 
     const auto TENSOR_NOT_REQUIRED = llama_model_loader::TENSOR_NOT_REQUIRED;
 
@@ -2176,7 +2264,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         const int max_backend_supported_layers = n_layer_all + 1;
         const int max_offloadable_layers       = n_layer_all + 1;
 
-        LLAMA_LOG_INFO("%s: offloaded %d/%d layers to GPU\n", __func__, std::min(n_gpu_layers, max_offloadable_layers), max_backend_supported_layers);
+        if (pimpl->has_layer_devices) {
+            int n_offloaded = pimpl->dev_output.dev != cpu_dev;
+            for (const auto & ld : pimpl->dev_layer) {
+                n_offloaded += ld.dev != cpu_dev;
+            }
+            LLAMA_LOG_INFO("%s: offloaded %d/%d layers to GPU (--layer-device)\n", __func__, n_offloaded, max_backend_supported_layers);
+        } else {
+            LLAMA_LOG_INFO("%s: offloaded %d/%d layers to GPU\n", __func__, std::min(n_gpu_layers, max_offloadable_layers), max_backend_supported_layers);
+        }
     }
 
     // print memory requirements per buffer type
@@ -2997,6 +3093,17 @@ bool llama_model::has_tensor_overrides() const {
     return pimpl->has_tensor_overrides;
 }
 
+bool llama_model::full_offload() const {
+    if (pimpl->has_layer_devices) {
+        return !pimpl->layer_devices_on_cpu;
+    }
+    return n_gpu_layers() > hparams.n_layer_all;
+}
+
+bool llama_model::layer_devices_contiguous() const {
+    return pimpl->layer_devices_contiguous;
+}
+
 const ggml_tensor * llama_model::get_tensor(const char * name) const {
     auto it = std::find_if(tensors_by_name.begin(), tensors_by_name.end(),
             [name](const std::pair<std::string, ggml_tensor *> & it) {
@@ -3299,6 +3406,7 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
+        /*.layer_devices               =*/ nullptr,
     };
 
     return result;
