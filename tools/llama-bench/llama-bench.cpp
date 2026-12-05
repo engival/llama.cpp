@@ -82,6 +82,35 @@ static bool vec_vec_tensor_buft_override_equal(const std::vector<std::vector<lla
     return true;
 }
 
+static bool operator==(const llama_model_layer_device & x, const llama_model_layer_device & y) {
+    return x.il_first == y.il_first && x.il_last == y.il_last && x.dev == y.dev;
+}
+
+// a --layer-device map in the form it was given: entries joined by ';', "none" for no map
+static std::string layer_devices_to_string(const std::vector<llama_model_layer_device> & layer_devices) {
+    std::string str;
+    for (const auto & ld : layer_devices) {
+        if (ld.dev == nullptr) {
+            break;
+        }
+        if (!str.empty()) {
+            str += ";";
+        }
+        if (ld.il_first == LLAMA_LAYER_DEVICE_OUTPUT) {
+            str += "out";
+        } else if (ld.il_last < 0) {
+            str += std::to_string(ld.il_first) + "-";
+        } else if (ld.il_last == ld.il_first) {
+            str += std::to_string(ld.il_first);
+        } else {
+            str += std::to_string(ld.il_first) + "-" + std::to_string(ld.il_last);
+        }
+        str += "=";
+        str += ggml_backend_dev_name(ld.dev);
+    }
+    return str.empty() ? "none" : str;
+}
+
 template <class T> static std::string join(const std::vector<T> & values, const std::string & delim) {
     std::ostringstream str;
     for (size_t i = 0; i < values.size(); i++) {
@@ -361,6 +390,7 @@ struct cmd_params {
     std::vector<std::vector<ggml_backend_dev_t>> devices;
     std::vector<std::vector<float>>  tensor_split;
     std::vector<std::vector<llama_model_tensor_buft_override>> tensor_buft_overrides;
+    std::vector<std::vector<llama_model_layer_device>> layer_devices;
     std::vector<bool>                embeddings;
     std::vector<bool>                no_op_offload;
     std::vector<bool>                no_host;
@@ -407,6 +437,7 @@ static const cmd_params cmd_params_defaults = {
     /* devices              */ { {} },
     /* tensor_split         */ { std::vector<float>(llama_max_devices(), 0.0f) },
     /* tensor_buft_overrides*/ { std::vector<llama_model_tensor_buft_override>{ { nullptr, nullptr } } },
+    /* layer_devices        */ { {} },
     /* embeddings           */ { false },
     /* no_op_offload        */ { false },
     /* no_host              */ { false },
@@ -482,6 +513,8 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  -embd, --embeddings <0|1>                         (default: %s)\n", join(cmd_params_defaults.embeddings, ",").c_str());
     printf("  -ts, --tensor-split <ts0/ts1/..>                  (default: 0)\n");
     printf("  -ot --override-tensor <tensor name pattern>=<buffer type>;...\n");
+    printf("                                                    (default: disabled)\n");
+    printf("  --layer-device <range>=<device>;...               per-layer device map, as in llama-cli; ';' between entries\n");
     printf("                                                    (default: disabled)\n");
     printf("  -nopo, --no-op-offload <0|1>                      (default: 0)\n");
     printf("  --no-host <0|1>                                   (default: %s)\n", join(cmd_params_defaults.no_host, ",").c_str());
@@ -991,6 +1024,28 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                     params.tensor_buft_overrides.push_back(group_tensor_buft_overrides);
                     override_group_span_len = std::strcspn(value, ",");
                 } while (!last_group);
+            } else if (arg == "--layer-device") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                // ',' separates the maps of a sweep, ';' the entries of one map; an empty map = none
+                for (const auto & map : string_split<std::string>(argv[i], ',')) {
+                    if (map.empty()) {
+                        params.layer_devices.push_back({});
+                        continue;
+                    }
+                    try {
+                        params.layer_devices.push_back(common_parse_layer_devices(map));
+                    } catch (const std::exception & e) {
+                        fprintf(stderr, "error: %s\n", e.what());
+                        invalid_param = true;
+                        break;
+                    }
+                }
+                if (invalid_param) {
+                    break;
+                }
             } else if (arg == "-r" || arg == "--repetitions") {
                 if (++i >= argc) {
                     invalid_param = true;
@@ -1145,6 +1200,9 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
     if (params.tensor_buft_overrides.empty()) {
         params.tensor_buft_overrides = cmd_params_defaults.tensor_buft_overrides;
     }
+    if (params.layer_devices.empty()) {
+        params.layer_devices = cmd_params_defaults.layer_devices;
+    }
     if (params.embeddings.empty()) {
         params.embeddings = cmd_params_defaults.embeddings;
     }
@@ -1176,6 +1234,15 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
         params.fit_params_min_ctx = cmd_params_defaults.fit_params_min_ctx;
     }
 
+    const bool has_layer_devices = std::any_of(params.layer_devices.begin(), params.layer_devices.end(),
+            [](const std::vector<llama_model_layer_device> & ldev) { return !ldev.empty(); });
+    const bool split_not_layer = std::any_of(params.split_mode.begin(), params.split_mode.end(),
+            [](llama_split_mode sm) { return sm != LLAMA_SPLIT_MODE_LAYER; });
+    if (has_layer_devices && split_not_layer) {
+        fprintf(stderr, "error: --layer-device requires --split-mode layer\n");
+        exit(1);
+    }
+
     return params;
 }
 
@@ -1203,6 +1270,7 @@ struct cmd_params_instance {
     std::vector<ggml_backend_dev_t> devices;
     std::vector<float> tensor_split;
     std::vector<llama_model_tensor_buft_override> tensor_buft_overrides;
+    std::vector<llama_model_layer_device> layer_devices; // empty, or terminated by dev == nullptr
     bool               embeddings;
     bool               no_op_offload;
     bool               no_host;
@@ -1224,6 +1292,7 @@ struct cmd_params_instance {
         mparams.tensor_split  = tensor_split.data();
         mparams.no_host       = no_host;
         mparams.use_extra_bufts = repack;
+        mparams.layer_devices = layer_devices.empty() ? nullptr : layer_devices.data();
 
         if (n_cpu_moe <= 0) {
             if (tensor_buft_overrides.empty()) {
@@ -1270,7 +1339,8 @@ struct cmd_params_instance {
                main_gpu == other.main_gpu && tensor_split == other.tensor_split &&
                load_mode == other.load_mode && lazy_mode == other.lazy_mode &&
                devices == other.devices && no_host == other.no_host && repack == other.repack &&
-               vec_tensor_buft_override_equal(tensor_buft_overrides, other.tensor_buft_overrides);
+               vec_tensor_buft_override_equal(tensor_buft_overrides, other.tensor_buft_overrides) &&
+               layer_devices == other.layer_devices;
     }
 
     llama_context_params to_llama_cparams() const {
@@ -1308,6 +1378,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
     for (const auto & devs : params.devices)
     for (const auto & ts : params.tensor_split)
     for (const auto & ot : params.tensor_buft_overrides)
+    for (const auto & ldev : params.layer_devices)
     for (const auto & noh : params.no_host)
     for (const auto & rpk : params.repack)
     for (const auto & embd : params.embeddings)
@@ -1351,6 +1422,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .devices               = */ devs,
                 /* .tensor_split          = */ ts,
                 /* .tensor_buft_overrides = */ ot,
+                /* .layer_devices         = */ ldev,
                 /* .embeddings            = */ embd,
                 /* .no_op_offload         = */ nopo,
                 /* .no_host               = */ noh,
@@ -1389,6 +1461,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .devices               = */ devs,
                 /* .tensor_split          = */ ts,
                 /* .tensor_buft_overrides = */ ot,
+                /* .layer_devices         = */ ldev,
                 /* .embeddings            = */ embd,
                 /* .no_op_offload         = */ nopo,
                 /* .no_host               = */ noh,
@@ -1427,6 +1500,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .devices               = */ devs,
                 /* .tensor_split          = */ ts,
                 /* .tensor_buft_overrides = */ ot,
+                /* .layer_devices         = */ ldev,
                 /* .embeddings            = */ embd,
                 /* .no_op_offload         = */ nopo,
                 /* .no_host               = */ noh,
@@ -1470,6 +1544,7 @@ struct test {
     std::vector<ggml_backend_dev_t> devices;
     std::vector<float>       tensor_split;
     std::vector<llama_model_tensor_buft_override> tensor_buft_overrides;
+    std::vector<llama_model_layer_device> layer_devices;
     bool                     embeddings;
     bool                     no_op_offload;
     bool                     no_host;
@@ -1511,6 +1586,7 @@ struct test {
         devices        = inst.devices;
         tensor_split   = inst.tensor_split;
         tensor_buft_overrides = inst.tensor_buft_overrides;
+        layer_devices  = inst.layer_devices;
         embeddings     = inst.embeddings;
         no_op_offload  = inst.no_op_offload;
         no_host        = inst.no_host;
@@ -1573,7 +1649,7 @@ struct test {
             "n_ubatch",       "n_threads",      "cpu_mask",      "cpu_strict",     "poll",
             "type_k",         "type_v",         "n_gpu_layers",  "n_cpu_moe",      "split_mode",
             "main_gpu",       "no_kv_offload",  "flash_attn",    "devices",        "tensor_split",
-            "tensor_buft_overrides",            "load_mode",     "lazy_mode",
+            "tensor_buft_overrides",            "layer_devices", "load_mode",     "lazy_mode",
             "embeddings",
             "no_op_offload",  "no_host",        "repack",        "fit_target",    "fit_min_ctx",
             "n_prompt",       "n_gen",          "n_depth",
@@ -1668,6 +1744,7 @@ struct test {
                                             devices_to_string(devices),
                                             tensor_split_str,
                                             tensor_buft_overrides_str,
+                                            layer_devices_to_string(layer_devices),
                                             llama_load_mode_name(load_mode),
                                             lazy_mode_str(lazy_mode),
                                             std::to_string(embeddings),
@@ -1821,7 +1898,13 @@ struct jsonl_printer : public printer {
 struct markdown_printer : public printer {
     std::vector<std::string> fields;
 
-    static int get_field_width(const std::string & field) {
+    // widest --layer-device map of the run, set by print_header
+    int layer_devices_width = 10;
+
+    int get_field_width(const std::string & field) const {
+        if (field == "layer_devices") {
+            return -layer_devices_width;
+        }
         if (field == "model") {
             return -30;
         }
@@ -1919,6 +2002,9 @@ struct markdown_printer : public printer {
         if (field == "tensor_buft_overrides") {
             return "ot";
         }
+        if (field == "layer_devices") {
+            return "ldev";
+        }
         if (field == "fit_target") {
             return "fitt";
         }
@@ -1987,6 +2073,12 @@ struct markdown_printer : public printer {
         }
         if (params.tensor_buft_overrides.size() > 1 || !vec_vec_tensor_buft_override_equal(params.tensor_buft_overrides, cmd_params_defaults.tensor_buft_overrides)) {
             fields.emplace_back("tensor_buft_overrides");
+        }
+        if (params.layer_devices.size() > 1 || params.layer_devices != cmd_params_defaults.layer_devices) {
+            fields.emplace_back("layer_devices");
+            for (const auto & ldev : params.layer_devices) {
+                layer_devices_width = std::max(layer_devices_width, (int) layer_devices_to_string(ldev).size());
+            }
         }
         if (params.load_mode.size() > 1 || params.load_mode != cmd_params_defaults.load_mode) {
             fields.emplace_back("load_mode");

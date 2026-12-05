@@ -2152,6 +2152,60 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
     llama_set_adapters_lora(ctx, loras.data(), loras.size(), scales.data());
 }
 
+std::vector<llama_model_layer_device> common_parse_layer_devices(const std::string & value) {
+    ggml_backend_load_all();
+
+    auto parse_layer = [](const std::string & s) -> int32_t {
+        size_t n = 0;
+        int v = -1;
+        try {
+            v = std::stoi(s, &n);
+        } catch (const std::exception &) {
+            n = 0;
+        }
+        if (s.empty() || n != s.size() || v < 0) {
+            throw std::invalid_argument(string_format("--layer-device: '%s' is not a layer index", s.c_str()));
+        }
+        return v;
+    };
+
+    std::string items = value;
+    std::replace(items.begin(), items.end(), ';', ',');
+
+    std::vector<llama_model_layer_device> layer_devices;
+    for (const auto & item : string_split<std::string>(items, ',')) {
+        const size_t pos = item.find('=');
+        if (pos == std::string::npos) {
+            throw std::invalid_argument(string_format("--layer-device: expected <range>=<device>, got '%s'", item.c_str()));
+        }
+        const std::string range = item.substr(0, pos);
+        const std::string name  = item.substr(pos + 1);
+
+        ggml_backend_dev_t dev = ggml_backend_dev_by_name(name.c_str());
+        if (!dev) {
+            throw std::invalid_argument(string_format("--layer-device: unknown device '%s' (see --list-devices, or CPU)", name.c_str()));
+        }
+
+        llama_model_layer_device ld = { LLAMA_LAYER_DEVICE_OUTPUT, LLAMA_LAYER_DEVICE_OUTPUT, dev };
+        if (range != "out") {
+            const size_t dash = range.find('-');
+            if (dash == std::string::npos) {
+                ld.il_first = ld.il_last = parse_layer(range);
+            } else {
+                ld.il_first = parse_layer(range.substr(0, dash));
+                ld.il_last  = dash + 1 == range.size() ? -1 : parse_layer(range.substr(dash + 1));
+                if (ld.il_last >= 0 && ld.il_last < ld.il_first) {
+                    throw std::invalid_argument(string_format("--layer-device: empty range '%s'", range.c_str()));
+                }
+            }
+        }
+        layer_devices.push_back(ld);
+    }
+    layer_devices.push_back({ 0, 0, nullptr });
+
+    return layer_devices;
+}
+
 struct llama_model_params common_model_params_to_llama(common_params & params) {
     auto mparams = llama_model_default_params();
 

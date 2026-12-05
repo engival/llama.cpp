@@ -1073,6 +1073,11 @@ using common_init_result_ptr = std::unique_ptr<common_init_result>;
 
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only = false);
 
+// parse a --layer-device value: <range>=<device> entries separated by ',' or ';'
+// range: a-b, a (one layer), a- (through the last layer and the output), out (the output layer)
+// returns the entries terminated by { 0, 0, nullptr }; throws std::invalid_argument on a bad value
+std::vector<llama_model_layer_device> common_parse_layer_devices(const std::string & value);
+
 struct llama_model_params   common_model_params_to_llama  (      common_params & params);
 struct llama_context_params common_context_params_to_llama(const common_params & params);
 
