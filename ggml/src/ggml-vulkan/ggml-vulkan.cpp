@@ -1490,6 +1490,108 @@ static vk_fa_tuning_params get_fa_tuning_params_coopmat1(const vk_device& device
     return result;
 }
 
+// Intel Xe2: coopmat1 FA on the 8x16x16 shape (flash_attn_cm1_xe.comp), SIMD16, 4 subgroups of 16 KV rows each.
+static vk_fa_tuning_params get_fa_tuning_params_xe_cm1(uint32_t hsk, uint32_t hsv) {
+    vk_fa_tuning_params result{};
+    result.path = FA_COOPMAT1;
+    result.xe_cm1 = true;
+
+    const uint32_t num_subgroups = 4;
+    result.block_rows = 16;
+    result.block_cols = 16 * num_subgroups;
+    result.row_split = num_subgroups;
+    result.subgroup_size = 16;
+    result.workgroup_size = num_subgroups * result.subgroup_size;
+
+    const uint32_t D = hsk | hsv;
+    const uint32_t D_lsb = D ^ (D & (D-1));  // extract lowest set bit
+    result.d_split = std::min(std::min(result.subgroup_size, 8u), D_lsb / 4);
+
+    return result;
+}
+
+static bool ggml_vk_flash_attn_xe_cm1_shmem_support(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool f32acc) {
+    // Needs to be kept up to date with flash_attn_cm1_xe.comp. kvsh is counted at its largest.
+    const uint32_t Br = params.block_rows;
+    const uint32_t Bc = params.block_cols;
+    const uint32_t row_split = params.row_split;
+    const uint32_t MatBr = 16;
+
+    const uint32_t hsk_pad = ROUNDUP_POW2(hsk, 16);
+    const uint32_t acctype = f32acc ? 4 : 2;
+    const uint32_t f16vec4 = 8;
+
+    const uint32_t tmpsh = row_split * sizeof(float);
+    const uint32_t iq_shmem = 16 * sizeof(ggml_fp16_t);
+    const uint32_t Qf = Br * (hsk_pad / 4 + 2) * f16vec4;
+    const uint32_t Psh = Br * (Bc / 4 + 2) * f16vec4;
+    const uint32_t sfsh = Bc * ((hsk <= 128) ? (Br / 4 + 2) : Br / 4) * 4 * acctype;
+    const uint32_t kvsh = Bc * std::max(16u / 4 + 2, MatBr / 4 * row_split) * f16vec4;
+    const uint32_t pvsh = MatBr * (row_split * MatBr / 4 + 2) * 4 * acctype;
+    const uint32_t slope = Br * acctype;
+    const uint32_t o_in_acc = Br * sizeof(float) + row_split * sizeof(uint32_t);
+
+    const uint32_t total_size = tmpsh + iq_shmem + Qf + Psh + sfsh + kvsh + pvsh + slope + o_in_acc;
+    GGML_UNUSED(hsv);
+    return total_size <= device->properties.limits.maxComputeSharedMemorySize;
+}
+
+// Whether the Xe cm1 shader can run this FA: Intel, 8x16x16 coopmat for the accumulator type, SIMD16, no BF16.
+static bool ggml_vk_fa_xe_cm1_supported(const vk_device& device, uint32_t hsk, uint32_t hsv, ggml_type k_type, ggml_type v_type, bool f32acc) {
+#if defined(VK_KHR_cooperative_matrix)
+    static const char * env = getenv("GGML_VK_XE_CM1");
+    if (env != nullptr && strcmp(env, "0") == 0) {
+        return false;
+    }
+    if (device->vendor_id != VK_VENDOR_ID_INTEL || device->architecture != INTEL_XE2 || !device->coopmat1_fa_support || device->coopmat2) {
+        return false;
+    }
+    if (!(f32acc ? device->coopmat_support_8x16x16_f32acc : device->coopmat_support_8x16x16_f16acc)) {
+        return false;
+    }
+    if (!device->subgroup_size_control || device->subgroup_min_size > 16 || device->subgroup_max_size < 16) {
+        return false;
+    }
+    if (k_type == GGML_TYPE_BF16 || v_type == GGML_TYPE_BF16) {
+        return false;
+    }
+    return ggml_vk_flash_attn_xe_cm1_shmem_support(device, get_fa_tuning_params_xe_cm1(hsk, hsv), hsk, hsv, f32acc);
+#else
+    GGML_UNUSED(device); GGML_UNUSED(hsk); GGML_UNUSED(hsv); GGML_UNUSED(k_type); GGML_UNUSED(v_type); GGML_UNUSED(f32acc);
+    return false;
+#endif
+}
+
+// Prefill shapes the Xe prefill kernel also takes (masked F16 K/V, or quantized K/V through its dequant pass): which of the two runs.
+// Measured on Arc Pro B70 (Mesa ANV), F16 and q8_0/q4_0 alike: cm1 wins for head size >= 128 at every row count tested
+// (16..4096), Xe prefill wins for small heads with many rows. When KV is not a multiple of cm1's 64-column block,
+// cm1 runs its clamped variant without the V^T pre-pass at about a third of its speed, so Xe prefill wins from fewer rows.
+// GGML_VK_XE_CM1=1 forces cm1, =xe forces the Xe prefill kernel (local A/B knob).
+static bool ggml_vk_fa_xe_cm1_beats_xe_prefill(uint32_t hsk, uint32_t hsv, uint32_t n_rows, uint32_t n_kv) {
+    static const char * env = getenv("GGML_VK_XE_CM1");
+    if (env != nullptr && strcmp(env, "1") == 0) {
+        return true;
+    }
+    if (env != nullptr && strcmp(env, "xe") == 0) {
+        return false;
+    }
+    const uint32_t hs = std::max(hsk, hsv);
+    if (n_kv % 64 != 0) {
+        return n_rows < (hs <= 64 ? 128u : hs <= 128 ? 1024u : 512u);
+    }
+    if (hs <= 64) {
+        return !(n_rows >= 1024 || (n_rows >= 256 && n_kv <= 1024));
+    }
+    if (hs <= 96) {
+        return !(n_rows >= 4096 || (n_rows >= 1024 && n_kv >= 16384));
+    }
+    if (hs > 256 && hs <= 512 && n_kv >= 65536) {
+        // hs 512 at 64k KV: cm1 drops to ~8 TF, Xe prefill keeps ~9.6 (hs 576 stays faster on cm1)
+        return false;
+    }
+    return true;
+}
+
 static vk_fa_tuning_params get_fa_tuning_params_coopmat2(const vk_device& device, uint32_t hsk, uint32_t hsv, uint32_t n_rows, uint32_t n_kv, ggml_type k_type, ggml_type v_type, bool f32acc, bool kv_rows) {
     GGML_UNUSED(n_kv);
     GGML_UNUSED(f32acc);
@@ -1572,10 +1674,13 @@ vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, 
 static constexpr uint32_t FA_FLAG_BIAS_STAGE = 256;
 // cm1 and cm2: with split-K, each workgroup takes every k_num-th KV block instead of a contiguous range
 static constexpr uint32_t FA_FLAG_KV_INTERLEAVE = 1024;
+// local: Intel Xe2 cm1 shader (flash_attn_cm1_xe.comp) and its V^T pre-pass; 512 is kv_rows, 1024 kv interleave
+static constexpr uint32_t FA_FLAG_XE_CM1 = 4096;
+static constexpr uint32_t FA_FLAG_XE_CM1_V_T = 8192;
 
 vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool aligned, bool f32acc,
                                                   bool use_mask, bool use_mask_opt, bool use_logit_softcap, bool use_sparse, bool use_kv_rows, ggml_type k_type, ggml_type v_type,
-                                                  uint32_t bias_bins, uint32_t gqa_tok) {
+                                                  uint32_t bias_bins, uint32_t gqa_tok, bool use_v_t) {
     const bool old_amd_windows = device->vendor_id == VK_VENDOR_ID_AMD && device->driver_id == vk::DriverId::eAmdProprietary &&
                                  (device->architecture == AMD_GCN || device->architecture == AMD_RDNA1 || device->architecture == AMD_RDNA2);
 
@@ -1587,7 +1692,9 @@ vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_
                      (params.q_in_regs  ? 32 : 0) |
                      (params.flip       ? 64 : 0) |
                      (params.flip_direct ? 128 : 0) |
-                     (use_kv_rows       ? 512 : 0);
+                     (use_kv_rows       ? 512 : 0) |
+                     (params.xe_cm1     ? FA_FLAG_XE_CM1 : 0) |
+                     (use_v_t           ? FA_FLAG_XE_CM1_V_T : 0);
 
     const uint32_t subgroup_size = params.disable_subgroups ? 0 : params.subgroup_size;
 
@@ -2736,11 +2843,16 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
             const bool bf16_kv = fa.first.k_type == GGML_TYPE_BF16;
             const bool flip = (fa.first.flags & 64) != 0;
+            const bool xe_cm1 = (fa.first.flags & FA_FLAG_XE_CM1) != 0;
 
             const char * shader_data;
             size_t shader_size;
             const char *name;
-            if (bf16_kv) {
+            if (xe_cm1) {
+                if (f32acc) { shader_data = flash_attn_f32_f16_xe_cm1_data;        shader_size = flash_attn_f32_f16_xe_cm1_len; }
+                else        { shader_data = flash_attn_f32_f16_xe_f16acc_cm1_data; shader_size = flash_attn_f32_f16_xe_f16acc_cm1_len; }
+                name = aligned ? "flash_attn_f32_f16_aligned_xe_cm1" : "flash_attn_f32_f16_xe_cm1";
+            } else if (bf16_kv) {
 #if defined(VK_KHR_shader_bfloat16)
                 if (!device->coopmat_bf16_support) continue;
                 if (flip) {
@@ -6041,6 +6153,9 @@ vk_device ggml_vk_get_device(size_t idx) {
                         if (prop.MSize == 16 && prop.NSize == 16 && prop.KSize == 16) {
                             device->coopmat_support_16x16x16_f32acc = true;
                         }
+                        if (prop.MSize == 8 && prop.NSize == 16 && prop.KSize == 16) {
+                            device->coopmat_support_8x16x16_f32acc = true;
+                        }
                     } else if ((vk::ComponentTypeKHR)prop.CType == vk::ComponentTypeKHR::eFloat16 &&
                                (vk::ComponentTypeKHR)prop.ResultType == vk::ComponentTypeKHR::eFloat16) {
                         // coopmat sizes not set yet
@@ -6058,6 +6173,9 @@ vk_device ggml_vk_get_device(size_t idx) {
                         }
                         if (prop.MSize == 16 && prop.NSize == 8 && prop.KSize == 16) {
                             device->coopmat_support_16x8x16_f16acc = true;
+                        }
+                        if (prop.MSize == 8 && prop.NSize == 16 && prop.KSize == 16) {
+                            device->coopmat_support_8x16x16_f16acc = true;
                         }
                     }
                 } else if ((vk::ComponentTypeKHR)prop.AType      == vk::ComponentTypeKHR::eSint8 &&
@@ -10474,6 +10592,20 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         tuning_params.row_split = 4;
     }
 
+    // Intel Xe2 prefill (local): our cm1 shader on 8x16x16, unless the Xe prefill kernel below takes the op and is faster.
+    // Decode (N <= 8) keeps the routing above. The shader does not gather kv_rows in place or apply an indexed bias,
+    // so those cases decline and keep upstream's routing; kv_rows compacted into the dense scratch are fine.
+    // xe_prefill_eligible has the same conditions as xe_fa_opt below.
+    // quantized K/V prefill reads the f16 copy written by the dequant pass
+    const bool xe_fa_dequant_prefill = xe_fa_usage && !xe_fa_decode && use_dequant_kv && !kv_raw_strided;
+    const bool xe_prefill_eligible = (xe_fa_candidate || xe_fa_dequant_prefill) && !use_sparse && (!kv_rows || compact_kv || !xe_fa_rows_prefill);
+    const bool use_xe_cm1 = gqa_ratio == 1 && N > 8 && !use_sparse && !use_kv_rows && bias_bins == 0 &&
+                            ggml_vk_fa_xe_cm1_supported(ctx->device, HSK, HSV, k_type_eff, v_type_eff, f32acc) &&
+                            (!xe_prefill_eligible || ggml_vk_fa_xe_cm1_beats_xe_prefill(HSK, HSV, N, KV));
+    if (use_xe_cm1) {
+        tuning_params = get_fa_tuning_params_xe_cm1(HSK, HSV);
+    }
+
     const uint32_t q_stride = (uint32_t)(nbq1 / ggml_type_size(q->type));
     const uint32_t q_stride_eff = gqa_ratio > 1 ? (uint32_t)(nbq2 / ggml_type_size(q->type)) : q_stride;
     uint32_t k_stride = (uint32_t)(nbk1 / ggml_type_size(k->type));
@@ -10539,9 +10671,16 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     bool use_mask_opt = mask && !use_sparse && (nem1 >= 32 || use_kv_rows) && (gqa_ratio == 1 || neq1 <= tuning_params.block_rows)
                         && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16
                         && (ctx->device->architecture != vk_device_architecture::AMD_GCN || HSK > 256 || HSV > 256);
+    // Xe cm1: V is the B operand of P * V, which ANV loads fast only from column-major memory.
+    // With enough query tiles, transpose V once into prealloc_x instead of per workgroup.
+    static const bool disable_v_t = getenv("GGML_VK_FA_NO_VT") != nullptr;
+    const uint64_t v_t_size = (uint64_t)HSV * KV * nev2 * nev3 * sizeof(ggml_fp16_t);
+    const bool use_v_t = use_xe_cm1 && !disable_v_t && v->type == GGML_TYPE_F16 && !use_dequant_kv && aligned &&
+                         N >= 4 * tuning_params.block_rows && v_t_size <= ctx->device->properties.limits.maxStorageBufferRange &&
+                         v_t_size <= ctx->device->max_buffer_size;
     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
                                                                    mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse, use_kv_rows, k_type_eff, v_type_eff,
-                                                                   bias_bins, gqa_tok);
+                                                                   bias_bins, gqa_tok, use_v_t);
     // GQA rows share one index row, the per-element bias is cheaper there
     if (bias_bins && gqa_ratio == 1 && !use_kv_rows && tuning_params.path == FA_COOPMAT2 &&
         ggml_vk_flash_attn_cm2_bias_stage_shmem_support(ctx->device, tuning_params, f32acc)) {
@@ -10558,9 +10697,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     vk_pipeline pipeline = nullptr;
 
-    // quantized K/V prefill reads the f16 copy written by the dequant pass
-    const bool xe_fa_dequant_prefill = xe_fa_usage && !xe_fa_decode && use_dequant_kv && !kv_raw_strided;
-    bool xe_fa_opt = (xe_fa_candidate || xe_fa_dequant_prefill) && !use_sparse && (!kv_rows || compact_kv || !xe_fa_rows_prefill);
+    bool xe_fa_opt = xe_prefill_eligible && !use_xe_cm1;
     bool xe_fa_use_2phases = false;
     std::pair<vk_pipeline, vk_pipeline> xe_fa_pipeline_dual_phases = { nullptr , nullptr };
     vk_pipeline xe_fa_pipeline = nullptr;
@@ -10701,6 +10838,14 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
     }
 
+    if (use_v_t) {
+        ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_cpy_transpose_16, 1);
+        if (ctx->prealloc_size_x < v_t_size) {
+            ctx->prealloc_size_x = v_t_size;
+            ggml_vk_preallocate_buffers(ctx, subctx);
+        }
+    }
+
     // Reserve space for split_k temporaries. For each split x batch, we need to store the O matrix (D x ne1)
     // and the per-row m and L values (ne1 rows). We store all the matrices first, followed by the rows.
     // For matrices, the order is (inner to outer) [HSV, ne1, k, ne2, ne3].
@@ -10834,6 +10979,39 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         ggml_vk_sync_buffers(ctx, subctx);
         k_buf = k_dst;
         v_buf = v_dst;
+    }
+
+    if (use_v_t) {
+        // V^T[i3][i2][d][kv], written as a copy of X[kv][d] (= V) whose dim 1 is innermost.
+        vk_op_unary_push_constants vt_pc{};
+        vt_pc.ne = (uint32_t)(HSV * KV * nev2 * nev3);
+        vt_pc.ne00 = vt_pc.ne10 = KV;
+        vt_pc.ne01 = vt_pc.ne11 = HSV;
+        vt_pc.ne02 = vt_pc.ne12 = (uint32_t)nev2;
+        vt_pc.ne03 = vt_pc.ne13 = (uint32_t)nev3;
+        vt_pc.nb00 = v_stride;
+        vt_pc.nb01 = 1;
+        vt_pc.nb02 = (uint32_t)(nbv2 / sizeof(ggml_fp16_t));
+        vt_pc.nb03 = (uint32_t)(nbv3 / sizeof(ggml_fp16_t));
+        vt_pc.nb10 = 1;
+        vt_pc.nb11 = KV;
+        vt_pc.nb12 = HSV * KV;
+        vt_pc.nb13 = (uint32_t)(HSV * KV * nev2);
+        init_pushconst_fastdiv(vt_pc);
+        const std::array<uint32_t, 3> vt_wg = {
+            std::min(CEIL_DIV(KV, 32u), ctx->device->properties.limits.maxComputeWorkGroupCount[0]),
+            std::min(CEIL_DIV(HSV, 32u), ctx->device->properties.limits.maxComputeWorkGroupCount[1]),
+            std::min((uint32_t)(nev2 * nev3), ctx->device->properties.limits.maxComputeWorkGroupCount[2]) };
+        if (ctx->prealloc_x_need_sync) {
+            ggml_vk_sync_buffers(ctx, subctx);
+        }
+        vk_subbuffer v_t_buf = vk_subbuffer{ ctx->prealloc_x, 0, v_t_size };
+        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_cpy_transpose_16, { v_buf, v_t_buf }, vt_pc, vt_wg);
+        ggml_vk_sync_buffers(ctx, subctx);
+        v_buf = v_t_buf;
+        v_stride = KV;
+        nbv2_eff = (uint32_t)(HSV * KV * sizeof(ggml_fp16_t));
+        nbv3_eff = (uint32_t)(HSV * KV * nev2 * sizeof(ggml_fp16_t));
     }
 
     uint32_t mask_n_head_log2 = ((sinks != nullptr) << 24) | n_head_log2;
@@ -10992,7 +11170,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                     pc, { workgroups_x, workgroups_y, workgroups_z });
     }
 
-    if (use_dequant_kv) {
+    if (use_dequant_kv || use_v_t) {
         ctx->prealloc_x_need_sync = true;
     }
     if (use_mask_opt || use_sparse) {
