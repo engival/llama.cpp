@@ -123,6 +123,9 @@ struct server_prompt_cache_disk {
     // the lora config at startup, the disk only holds the states made with it
     std::vector<common_adapter_lora_info> lora;
 
+    // the prompt can be saved: long enough, made with the startup lora config (counts the skips)
+    bool wants(const server_prompt & prompt);
+
     // removes the saved prompts that are a prefix of this one, then the oldest files if over the limit
     bool save(const server_prompt_cache_state & state);
 
@@ -134,6 +137,12 @@ struct server_prompt_cache_disk {
 
     // same match as load(), but only among the files that are already known: the directory is not accessed
     bool has_better(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min);
+
+    // the prompt is on disk, its file is marked as the most recently used one
+    bool contains(const server_tokens & tokens);
+
+    // marks the best match as the most recently used one
+    void touch_best(const server_tokens & tokens, size_t n_tokens_max);
 
 private:
     using entry_list = std::list<server_prompt_cache_disk_entry>;
@@ -168,6 +177,10 @@ private:
 // id of everything that makes a saved state unusable when it changes
 std::string server_prompt_cache_disk_compat(const common_params & params, uint64_t id_tgt, std::optional<uint64_t> id_dft);
 
+// <model file stem>-<hash of the model path>: one subdirectory per model, so that models sharing a directory
+// do not evict each other
+std::string server_prompt_cache_disk_subdir(const common_params & params);
+
 struct server_prompt_cache {
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
@@ -178,6 +191,15 @@ struct server_prompt_cache {
 
     // optional, the states that are dropped from the RAM are saved there
     std::unique_ptr<server_prompt_cache_disk> disk;
+
+    // false: disk only, a state goes straight from the slot to the disk (--cache-dir without --cache-ram)
+    bool ram_tier = true;
+
+    // a state of this size skips the RAM: disk only, or larger than the RAM limit
+    bool disk_direct(size_t state_size) const;
+
+    // marks the best match on the disk as the most recently used, so that the save before its load does not evict it
+    void disk_touch_best(const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot);
 
     // in bytes, 0 = no limit
     size_t limit_size = 0;
@@ -208,8 +230,10 @@ struct server_prompt_cache {
     // saves all the states to disk, they stay in the RAM
     void flush_to_disk();
 
+    // false if not saved
+    bool save_to_disk(const server_prompt_cache_state & state);
+
 private:
-    void save_to_disk(const server_prompt_cache_state & state);
 
     void pop_oldest();
 };

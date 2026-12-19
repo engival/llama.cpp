@@ -23,7 +23,8 @@ def read_log() -> str:
 
 
 def cache_files() -> list[str]:
-    return sorted(glob.glob(os.path.join(cache_dir, "*.cache")))
+    # one subdirectory per model
+    return sorted(glob.glob(os.path.join(cache_dir, "*", "*.cache")))
 
 
 def process_prompt(prompt, **kwargs):
@@ -57,6 +58,8 @@ def create_server_preset(preset):
     server.server_metrics = True
     server.cache_disk = cache_dir
     server.cache_disk_min_tokens = 0
+    # these tests are for the RAM + disk mode, without an explicit --cache-ram the cache is on disk only
+    server.cache_ram = 8192
     server.share_console = True
     fd, server.log_path = tempfile.mkstemp(suffix=".log")
     os.close(fd)
@@ -234,7 +237,8 @@ def test_cache_disk_shared_dir():
     server.start()
     timings = process_prompt(PROMPT_A)
     assert timings["cache_n"] == len(PROMPT_A) - 1
-    assert get_metric("files") == 2
+    # one subdirectory per model, a server only sees its own files
+    assert get_metric("files") == 1
 
     server.stop()
     assert TAG_DISK_LOAD in read_log()
@@ -254,3 +258,33 @@ def test_cache_disk_lora():
     process_prompt(PROMPT_A)
     server.stop()
     assert len(cache_files()) == 1
+
+
+def test_cache_disk_only_switch():
+    # no --cache-ram: disk only, the outgoing state is written when the slot switches prompts
+    server.cache_ram = None
+    server.start()
+    process_prompt(PROMPT_A)
+    assert len(cache_files()) == 0
+
+    process_prompt(PROMPT_B)
+    assert len(cache_files()) == 1
+
+    timings = process_prompt(PROMPT_A + [7, 8, 9])
+    assert TAG_DISK_LOAD in read_log()
+    assert timings["cache_n"] == len(PROMPT_A)
+    assert len(cache_files()) == 2
+
+
+def test_cache_disk_only_restart():
+    server.cache_ram = None
+    server.start()
+    process_prompt(PROMPT_A)
+    server.stop()
+    assert len(cache_files()) == 1
+
+    server.start()
+    timings = process_prompt(PROMPT_A + [7, 8, 9])
+    assert TAG_DISK_LOAD in read_log()
+    assert timings["cache_n"] == len(PROMPT_A)
+    assert timings["prompt_n"] == 3

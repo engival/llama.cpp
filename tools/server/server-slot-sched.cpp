@@ -13,6 +13,11 @@
 #include <iterator>
 #include <regex>
 
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 //
 // server_prompt
 //
@@ -316,18 +321,25 @@ static std::vector<std::shared_ptr<const common_prompt_checkpoint>> select_check
     return res;
 }
 
-bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
-    const auto & tokens = state.prompt.tokens;
-
-    if (tokens.empty() || state.data.main.empty()) {
+bool server_prompt_cache_disk::wants(const server_prompt & prompt) {
+    if (prompt.tokens.empty()) {
         return false;
     }
-    if (!are_lora_equal(state.prompt.lora, lora)) {
+    if (!are_lora_equal(prompt.lora, lora)) {
         stats.n_skips_lora++;
         return false;
     }
-    if (tokens.size() < (size_t) min_tokens) {
+    if (prompt.tokens.size() < (size_t) min_tokens) {
         stats.n_skips_min_tokens++;
+        return false;
+    }
+    return true;
+}
+
+bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
+    const auto & tokens = state.prompt.tokens;
+
+    if (state.data.main.empty() || !wants(state.prompt)) {
         return false;
     }
 
@@ -376,6 +388,31 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
         }
     }
 
+    // free-space floor: max(1 GiB, 5 % of the filesystem), the freed space is counted here because
+    // some filesystems (ZFS) report it late
+    {
+        std::error_code ec_space;
+        const auto space = fs::space(dir, ec_space);
+        if (!ec_space) {
+            const uint64_t floor = std::max<uint64_t>(1ull << 30, space.capacity / 20);
+
+            uint64_t available = space.available;
+            while (!entries.empty() && available < size_file + floor) {
+                SRV_WRN(" - low free disk space, removing oldest file '%s' (size = %.3f MiB)\n",
+                        entries.front().name.c_str(), entries.front().size / (1024.0 * 1024.0));
+                available += entries.front().size;
+                remove(entries.begin());
+                stats.n_evictions++;
+            }
+
+            if (available < size_file + floor) {
+                SRV_WRN(" - not enough free disk space for %.3f MiB (free: %.3f MiB, floor: %.3f MiB), skipping\n",
+                        size_file / (1024.0 * 1024.0), available / (1024.0 * 1024.0), floor / (1024.0 * 1024.0));
+                return false;
+            }
+        }
+    }
+
     const int64_t t_start = ggml_time_us();
 
     const fs::path path     = dir / name;
@@ -412,6 +449,21 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
             return false;
         }
     }
+
+#ifndef _WIN32
+    // off by default: the fsync of a multi-GiB state can take seconds, and a file lost in a crash is only a cache miss
+    static const bool do_fsync = [] {
+        const char * env = getenv("LLAMA_CACHE_DIR_FSYNC");
+        return env != nullptr && std::string(env) == "1";
+    }();
+    if (do_fsync) {
+        const int fd = ::open(path_tmp.c_str(), O_RDONLY);
+        if (fd >= 0) {
+            ::fsync(fd);
+            ::close(fd);
+        }
+    }
+#endif
 
     // a reader never sees a half written file
     fs::rename(path_tmp, path, ec);
@@ -453,11 +505,14 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
     entries.push_back(std::move(entry));
     dir_mtime = fs::last_write_time(dir, ec);
 
+    const int64_t t_save = ggml_time_us() - t_start;
+
     stats.n_saves++;
     stats.size_saved += size_file;
-    stats.t_save     += ggml_time_us() - t_start;
+    stats.t_save     += t_save;
 
-    SRV_INF("saved prompt with %zu tokens to disk, %.3f MiB, '%s'\n", tokens.size(), size_file / (1024.0 * 1024.0), name.c_str());
+    SRV_INF("saved prompt with %zu tokens to disk, %.3f MiB in %.2f s (%.0f MiB/s), '%s'\n", tokens.size(), size_file / (1024.0 * 1024.0),
+            t_save / 1e6, size_file / (1024.0 * 1024.0) / std::max(1e-6, t_save / 1e6), name.c_str());
 
     return true;
 }
@@ -489,6 +544,46 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
 
 bool server_prompt_cache_disk::has_better(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min) {
     return find(tokens, n_prefix_min, n_tokens_max, f_keep_min) != entries.end();
+}
+
+bool server_prompt_cache_disk::contains(const server_tokens & tokens) {
+    if (tokens.empty()) {
+        return false;
+    }
+
+    const std::string name = make_name(compat, tokens.get_hash());
+
+    common_file_lock lock(lock_path);
+    if (!lock.acquire()) {
+        return false;
+    }
+    refresh();
+
+    for (auto it = entries.begin(); it != entries.end(); ++it) {
+        if (it->name == name) {
+            touch(it);
+            return true;
+        }
+    }
+
+    return false;
+}
+
+void server_prompt_cache_disk::touch_best(const server_tokens & tokens, size_t n_tokens_max) {
+    if (find(tokens, 0, n_tokens_max, -1.0f) == entries.end()) {
+        return;
+    }
+
+    common_file_lock lock(lock_path);
+    if (!lock.acquire()) {
+        return;
+    }
+    refresh();
+
+    const auto it = find(tokens, 0, n_tokens_max, -1.0f);
+    if (it != entries.end()) {
+        touch(it);
+    }
 }
 
 bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state, float f_keep_min) {
@@ -572,11 +667,14 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
         return false;
     }
 
-    SRV_INF("loaded prompt with %zu tokens from disk, %.3f MiB, '%s'\n", it->tokens.size(), it->size / (1024.0 * 1024.0), it->name.c_str());
+    const int64_t t_load = ggml_time_us() - t_start;
+
+    SRV_INF("loaded prompt with %zu tokens from disk, %.3f MiB in %.2f s (%.0f MiB/s), '%s'\n", it->tokens.size(), it->size / (1024.0 * 1024.0),
+            t_load / 1e6, it->size / (1024.0 * 1024.0) / std::max(1e-6, t_load / 1e6), it->name.c_str());
 
     stats.n_loads++;
     stats.size_loaded += it->size;
-    stats.t_load      += ggml_time_us() - t_start;
+    stats.t_load      += t_load;
 
     touch(it);
 
@@ -602,6 +700,33 @@ static void compat_add_file(std::string & buf, const std::string & path) {
     compat_add(buf, path);
     compat_add(buf, (uint64_t) (path.empty() ? 0 : fs::file_size(path, ec)));
     compat_add(buf, (int64_t)  (path.empty() ? 0 : fs::last_write_time(path, ec).time_since_epoch().count()));
+}
+
+std::string server_prompt_cache_disk_subdir(const common_params & params) {
+    std::error_code ec;
+    fs::path model_path = fs::absolute(params.model.path, ec);
+    if (ec) {
+        model_path = params.model.path;
+    }
+    const std::string path = model_path.lexically_normal().string();
+
+    uint64_t hash = 0xcbf29ce484222325ull; // FNV-1a
+    for (const unsigned char c : path) {
+        hash = (hash ^ c) * 0x100000001b3ull;
+    }
+
+    std::string stem = model_path.stem().string();
+    for (char & c : stem) {
+        const bool keep = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
+        if (!keep) {
+            c = '_';
+        }
+    }
+
+    char hex[17];
+    snprintf(hex, sizeof(hex), "%016llx", (unsigned long long) hash);
+
+    return (stem.empty() ? std::string("model") : stem) + "-" + hex;
 }
 
 std::string server_prompt_cache_disk_compat(const common_params & params, uint64_t id_tgt, std::optional<uint64_t> id_dft) {
@@ -740,9 +865,17 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     return &states.back();
 }
 
-void server_prompt_cache::save_to_disk(const server_prompt_cache_state & state) {
-    if (disk) {
-        disk->save(state);
+bool server_prompt_cache::save_to_disk(const server_prompt_cache_state & state) {
+    return disk && disk->save(state);
+}
+
+bool server_prompt_cache::disk_direct(size_t state_size) const {
+    return disk && (!ram_tier || (limit_size > 0 && state_size > limit_size));
+}
+
+void server_prompt_cache::disk_touch_best(const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot) {
+    if (disk && !lora_should_clear_cache(disk->lora, lora_new)) {
+        disk->touch_best(tokens_new, n_ctx_slot);
     }
 }
 
@@ -883,6 +1016,12 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 }
 
 void server_prompt_cache::update() {
+    // disk only: the states go straight between the slots and the disk, nothing is kept here
+    if (!ram_tier) {
+        states.clear();
+        return;
+    }
+
     if (limit_size > 0) {
         while (!states.empty() && size() > limit_size) {
             SRV_WRN(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
