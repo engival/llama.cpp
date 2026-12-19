@@ -168,8 +168,8 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `-ctxcp, --ctx-checkpoints, --swa-checkpoints N` | max number of context checkpoints to create per slot (default: 32)[(more info)](https://github.com/ggml-org/llama.cpp/pull/15293)<br/>(env: LLAMA_ARG_CTX_CHECKPOINTS) |
 | `-cms, --checkpoint-min-step N` | minimum spacing between context checkpoints in tokens (default: 8192, 0 = no minimum)<br/>(env: LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT) |
 | `-cram, --cache-ram N` | set the maximum cache size in MiB (default: 8192, 0 for decision models, -1 - no limit, 0 - disable)[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)<br/>(env: LLAMA_ARG_CACHE_RAM) |
-| `-cdisk, --cache-disk PATH` | experimental: directory of the disk prompt cache: the prompts that are dropped from the RAM cache are saved there and loaded back when needed, also after a restart (default: disabled, requires cache-ram)<br/>(env: LLAMA_ARG_CACHE_DISK) |
-| `--cache-disk-max-size N` | set the maximum size of the disk prompt cache directory in MiB, the oldest files are removed first (default: -1, -1 - no limit)<br/>(env: LLAMA_ARG_CACHE_DISK_MAX_SIZE) |
+| `-cdisk, --cache-disk, --cache-dir PATH` | experimental: directory of the disk prompt cache (one subdirectory per model, created if missing): the prompts are saved there and loaded back when needed, also after a restart; without an explicit --cache-ram the cache is on disk only, with it the prompts that are dropped from the RAM cache go to the disk (default: disabled)<br/>(env: LLAMA_ARG_CACHE_DISK) |
+| `--cache-disk-max-size, --cache-dir-max N` | set the maximum size of the disk prompt cache directory in MiB, the oldest files are removed first (default: -1, -1 - no limit)<br/>(env: LLAMA_ARG_CACHE_DISK_MAX_SIZE) |
 | `--cache-disk-min-tokens N` | minimum number of tokens for a prompt to be saved to the disk prompt cache, and to gain when one is loaded, fewer tokens are faster to process again than to load (default: 1024)<br/>(env: LLAMA_ARG_CACHE_DISK_MIN_TOKENS) |
 | `-kvu, --kv-unified, -no-kvu, --no-kv-unified` | use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)<br/>(env: LLAMA_ARG_KV_UNIFIED) |
 | `--cache-idle-slots, --no-cache-idle-slots` | save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)<br/>(env: LLAMA_ARG_CACHE_IDLE_SLOTS) |
@@ -358,13 +358,15 @@ services:
 
 This feature is experimental: its behavior, options and file format can change.
 
-With `--cache-disk PATH`, the prompts that no longer fit in the RAM cache (`--cache-ram`) are kept in a directory, and they are still there after a restart. The directory must exist, and the RAM cache must be enabled.
+With `--cache-disk PATH` (alias `--cache-dir`), the prompts are kept in a directory, and they are still there after a restart. Each model gets its own subdirectory, `<model file stem>-<hash of the model path>`, which is created if missing.
+
+Without an explicit `--cache-ram`, the cache is on disk only: a slot state goes straight to the disk when the slot switches prompts, and no state is held in host RAM. With `--cache-ram N`, the disk is a second tier: the prompts that no longer fit in the RAM cache go to the disk, and a state larger than the RAM limit goes straight to the disk.
 
 ```sh
 llama-server -m model.gguf --cache-disk /path/to/cache --cache-disk-max-size 32768
 ```
 
-- **Saving:** a prompt is saved when the RAM cache drops it, and when the server shuts down or goes to sleep (idle slots included). A server that is killed loses the prompts that were only in RAM.
+- **Saving:** a prompt is saved when the RAM cache drops it (disk only: when the slot switches prompts), and when the server shuts down or goes to sleep. At shutdown all the slots are saved, a slot that is still processing first, before the server waits for its HTTP clients. A server that is killed loses the prompts that were only in RAM.
 - **Loading:** a disk entry must match more tokens and retain a larger fraction of its prompt than the best match in the slot or RAM cache. At least 25% of the saved prompt must match, and the match must be over `--cache-disk-min-tokens` tokens longer than the best one in the slot or RAM cache. Of the qualifying files, the server loads the one with the longest matching prefix.
 - **Context checkpoints:** with a hybrid or SWA model, a prompt that differs before the end can only be reused from a checkpoint. A file keeps the checkpoints of the last request and the nearest checkpoint at or before the start of the first and last user messages, if available. This lets other conversations reuse the system prompt and lets you edit the last user message after tool calls.
 - **Size:** a file is about as large as the same prompt in the RAM cache. With `--cache-disk-max-size N`, the least recently used files are removed to stay under `N` MiB. There is no limit by default.
@@ -375,8 +377,9 @@ Notes:
 
 - The files hold the prompt tokens as they are, so anyone who can read the directory can read the prompts.
 - While a large state is written or read, the other requests wait.
-- A new file needs enough free space for the whole state. The cache can temporarily exceed `--cache-disk-max-size` by one file because the server removes old files only after the new file is in place.
-- Several servers can share the directory, for example the models of a router, and `--cache-disk-max-size` then applies to all of them together. They take turns: while one reads or writes a file, the others wait.
+- A new file needs enough free space for the whole state, plus a floor of max(1 GiB, 5% of the filesystem). The oldest files are removed to keep that floor, and the save is skipped if there is still not enough room. The cache can temporarily exceed `--cache-disk-max-size` by one file because the server removes old files only after the new file is in place.
+- The files are not synced to the disk before they are renamed into place. Set `LLAMA_CACHE_DIR_FSYNC=1` to fsync them.
+- Several servers can share the directory, for example the models of a router. `--cache-disk-max-size` applies per model subdirectory. Servers of the same model take turns: while one reads or writes a file, the others wait.
 - In router mode, a model that is unloaded has `stop-timeout` seconds to save its prompts.
 - With `--metrics`, see the `llamacpp:prompt_cache_disk_*` metrics in [`/metrics`](#get-metrics-prometheus-compatible-metrics-exporter).
 
