@@ -844,6 +844,8 @@ struct vk_device_struct {
     bool coopmat_support_16x16x16_f16acc {};
     bool coopmat_support_16x8x16_f16acc {};
     bool coopmat_support_16x16x16_f32acc {};
+    bool coopmat_support_8x16x16_f16acc {};
+    bool coopmat_support_8x16x16_f32acc {};
     bool coopmat1_fa_support {};
     uint32_t coopmat_m;
     uint32_t coopmat_n;
@@ -1562,13 +1564,14 @@ struct vk_fa_tuning_params {
     bool flip;
     bool flip_direct;
     bool kv_rows;
+    bool xe_cm1;
     uint32_t limit_occupancy_shmem;
 
     void print() const {
         std::cerr << "path=" << path << " workgroup_size=" << workgroup_size << " subgroup_size=" << subgroup_size <<
                      " block_rows=" << block_rows << " block_cols=" << block_cols << " d_split=" << d_split <<
                      " row_split=" << row_split << " shmem_staging=" << shmem_staging << " disable_subgroups=" << disable_subgroups <<
-                     " q_in_regs=" << q_in_regs << " flip=" << flip << " flip_direct=" << flip_direct << " kv_rows=" << kv_rows << " limit_occupancy_shmem=" << limit_occupancy_shmem << std::endl;
+                     " q_in_regs=" << q_in_regs << " flip=" << flip << " flip_direct=" << flip_direct << " kv_rows=" << kv_rows << " xe_cm1=" << xe_cm1 << " limit_occupancy_shmem=" << limit_occupancy_shmem << std::endl;
     }
 };
 

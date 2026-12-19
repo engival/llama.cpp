@@ -405,6 +405,10 @@ void process_shaders() {
                 fa_flip_dict.erase("DATA_A_IQ4_NL");
                 string_to_spv("flash_attn_f32_f16_flip", "flash_attn_cm1_flip.comp",
                     merge_maps(fa_flip_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}}), fp16, true, false, f16acc);
+
+                // local: Intel Xe2 cm1 on 8x16x16
+                string_to_spv("flash_attn_f32_f16_xe", "flash_attn_cm1_xe.comp",
+                    merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}}), fp16, true, false, f16acc);
             }
 
             string_to_spv("flash_attn_f32_f16", "flash_attn.comp",

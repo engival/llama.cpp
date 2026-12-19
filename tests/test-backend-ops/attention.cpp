@@ -1652,6 +1652,8 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
             test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {2, 1}, kv, 333, true, false, 0, 0, prec, GGML_TYPE_F16, GGML_TYPE_F16));
         }
     }
+    // yue2 NAR padding-only mask, correctness side (local)
+    test_cases.emplace_back(new test_flash_attn_ext_pad_mask(128, 128, 8, {2, 1}, 1024, 333, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
 
     // asymmetric head_dim (hsk != hsv) with one or both sides not 64-aligned
     test_cases.emplace_back(new test_flash_attn_ext(72, 64, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
@@ -2225,6 +2227,32 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     }
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {4, 1}, 4096, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {2, 1}, 512, 3823, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+
+    // Intel Xe2 routing sweep (local): F16 K/V + mask, where both cm1 and the Xe prefill kernel can run
+    for (auto [hs, nh, gqa] : std::vector<std::array<int64_t, 3>>{ {64, 8, 4}, {96, 8, 4}, {128, 8, 2}, {128, 8, 4}, {256, 4, 6} }) {
+        for (int64_t nb : { 16, 32, 64, 128, 256, 512, 1024, 2048, 4096 }) {
+            for (int64_t kv : { 1024, 4096, 16384 }) {
+                test_cases.emplace_back(new test_flash_attn_ext(hs, hs, nh, {gqa, 1}, kv, nb, true, false, 0, 0, GGML_PREC_UNDEFINED, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
+            }
+        }
+    }
+    // Intel Xe2 routing sweep, quantized K/V (local): the Xe prefill kernel takes these via its dequant pass since #34246.
+    // kv_view = false gives the dense cache layout that the dequant pass (and so Xe prefill) needs.
+    for (ggml_type kvt : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 }) {
+        for (auto [hs, nh, gqa] : std::vector<std::array<int64_t, 3>>{ {64, 8, 4}, {128, 8, 2}, {256, 4, 6} }) {
+            for (int64_t nb : { 16, 64, 256, 1024, 4096 }) {
+                for (int64_t kv : { 4096, 16384 }) {
+                    test_cases.emplace_back(new test_flash_attn_ext(hs, hs, nh, {gqa, 1}, kv, nb, true, false, 0, 0, GGML_PREC_UNDEFINED, kvt, kvt, {0, 2, 1, 3}, false));
+                }
+            }
+        }
+    }
+    // Intel Xe2 routing sweep, KV not a multiple of 64 (local): cm1 runs its clamped variant there
+    for (auto [hs, nh, gqa] : std::vector<std::array<int64_t, 3>>{ {64, 8, 4}, {128, 8, 2}, {256, 4, 6} }) {
+        for (int64_t nb : { 16, 128, 512, 2048 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(hs, hs, nh, {gqa, 1}, 4100, nb, true, false, 0, 0, GGML_PREC_UNDEFINED, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
+        }
+    }
 
     // Sparse flash attention (n_kv_max hint) decode across KV depths.
     // Shapes: 576/512 DeepSeek MLA, 512/512 DeepSeek-V4/GLM-5.2, 256/256 gqa12 Qwen QSA.
