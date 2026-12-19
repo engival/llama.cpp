@@ -968,6 +968,13 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         params.cors_origins = "localhost";
     }
 
+    if (!params.layer_devices.empty()) {
+        if (params.split_mode != LLAMA_SPLIT_MODE_LAYER) {
+            throw std::invalid_argument("error: --layer-device requires --split-mode layer\n");
+        }
+        params.layer_devices.push_back({ 0, 0, nullptr });
+    }
+
     // pad tensor_buft_overrides for llama_params_fit:
     const size_t ntbo = llama_max_tensor_buft_overrides();
     while (params.tensor_buft_overrides.size() < ntbo) {
@@ -2790,6 +2797,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             parse_tensor_buffer_overrides(value, params.tensor_buft_overrides);
         }
     ).set_env("LLAMA_ARG_OVERRIDE_TENSOR"));
+    add_opt(common_arg(
+        {"--layer-device"}, "<range>=<device>[,;]...",
+        "place layers on devices, any order, on top of -ngl/-ts (split mode 'layer' only); weights, KV cache and\n"
+        "recurrent state of a layer follow it. range: a-b, a (one layer), a- (through the last layer and the output),\n"
+        "out (the output layer); device: a name from --list-devices, or CPU. Entries are separated by ',' or ';'\n"
+        "(llama-bench takes ';' only, ',' starts the next map of a sweep). Later entries win.\n"
+        "e.g. --layer-device 0-11=Vulkan1,12-27=Vulkan0,28-=Vulkan1",
+        [](common_params & params, const std::string & value) {
+            // repeated flags append; the terminator is added once after parsing
+            const auto parsed = common_parse_layer_devices(value);
+            params.layer_devices.insert(params.layer_devices.end(), parsed.begin(), parsed.end() - 1);
+        }
+    ).set_env("LLAMA_ARG_LAYER_DEVICE"));
     add_opt(common_arg(
         {"-cmoe", "--cpu-moe"},
         "keep all Mixture of Experts (MoE) weights in the CPU",

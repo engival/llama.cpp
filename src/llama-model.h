@@ -1063,6 +1063,11 @@ struct llama_model {
 
     bool has_tensor_overrides() const;
 
+    // every layer and the output sit on a GPU: n_gpu_layers > n_layer_all, or the final --layer-device map
+    bool full_offload() const;
+    // each device holds one contiguous run of layers (what pipeline parallelism assumes); always true without --layer-device
+    bool layer_devices_contiguous() const;
+
     const struct ggml_tensor * get_tensor(const char * name) const;
 
     // the RoPE of a layer, used by both the model graph and the K-shift
@@ -1183,6 +1188,9 @@ struct llama_model_base : public llama_model {
 
     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);
+
+    // helper: overwrite dev_layer/dev_output from params.layer_devices (--layer-device) and log the resulting map
+    void apply_layer_devices(ggml_backend_dev_t cpu_dev);
 
     void load_stats  (llama_model_loader & ml) override;
     void load_hparams(llama_model_loader & ml) override;

@@ -563,6 +563,7 @@ struct common_params {
     std::vector<std::string> antiprompt; // strings upon which more user input is prompted (a.k.a. reverse prompts)
     std::vector<llama_model_kv_override> kv_overrides;
     std::vector<llama_model_tensor_buft_override> tensor_buft_overrides;
+    std::vector<llama_model_layer_device> layer_devices; // --layer-device, terminated by an entry with dev == nullptr
 
     bool lora_init_without_apply = false; // only load lora to memory, but do not apply it to ctx (user can manually apply lora later using llama_adapter_lora_apply)
     std::vector<common_adapter_lora_info> lora_adapters; // lora adapter path with user defined scale
@@ -1071,6 +1072,11 @@ private:
 using common_init_result_ptr = std::unique_ptr<common_init_result>;
 
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only = false);
+
+// parse a --layer-device value: <range>=<device> entries separated by ',' or ';'
+// range: a-b, a (one layer), a- (through the last layer and the output), out (the output layer)
+// returns the entries terminated by { 0, 0, nullptr }; throws std::invalid_argument on a bad value
+std::vector<llama_model_layer_device> common_parse_layer_devices(const std::string & value);
 
 struct llama_model_params   common_model_params_to_llama  (      common_params & params);
 struct llama_context_params common_context_params_to_llama(const common_params & params);

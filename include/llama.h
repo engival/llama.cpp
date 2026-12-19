@@ -329,6 +329,15 @@ extern "C" {
         ggml_backend_buffer_type_t buft;
     };
 
+    // place a range of layers on a device (--layer-device); later entries win over earlier ones
+    #define LLAMA_LAYER_DEVICE_OUTPUT (-1)
+
+    struct llama_model_layer_device {
+        int32_t il_first;       // first layer, or LLAMA_LAYER_DEVICE_OUTPUT for the output layer
+        int32_t il_last;        // last layer, inclusive; -1 = through the last layer, the output layer included
+        ggml_backend_dev_t dev; // a device of the model or the CPU; NULL terminates the list
+    };
+
     struct llama_model_params {
         // NULL-terminated list of devices to use for offloading (if NULL, all available devices are used)
         ggml_backend_dev_t * devices;
@@ -366,6 +375,10 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+
+        // NULL-terminated list of per-layer device assignments applied on top of n_gpu_layers/tensor_split
+        // (split_mode LLAMA_SPLIT_MODE_LAYER only); NULL = none
+        const struct llama_model_layer_device * layer_devices;
     };
 
     struct llama_sampler_seq_config {
