@@ -4873,4 +4873,8 @@ void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 2, 1e-12f, true));
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 4, 1e-12f, true));
     }
+
+    // yue2 NAR per-head q/k norm + NEOX rope (head_dim 128, 16 q / 8 kv heads, 3823 tokens)
+    test_cases.emplace_back(new test_rms_norm_mul_rope({128, 16, 3823, 1}, 1e-6f, false, false, true, GGML_ROPE_TYPE_NEOX));
+    test_cases.emplace_back(new test_rms_norm_mul_rope({128, 8, 3823, 1}, 1e-6f, false, false, true, GGML_ROPE_TYPE_NEOX));
 }
