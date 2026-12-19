@@ -462,6 +462,10 @@ class common_chat_session {
 
     void apply_sampling(common_params_sampling & sampling) const;
 
+    // replace the rendered generation prompt, for callers that send their own
+    // assistant prefill as the raw prompt tail (server /completions/parsed)
+    void set_generation_prompt(const llama_vocab * vocab, const std::string & text);
+
     bool has_template() const { return templated; }
 
     const common_chat_msg & feed(const common_chat_input & chunk);
