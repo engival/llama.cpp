@@ -1431,6 +1431,14 @@ static vk_fa_tuning_params get_fa_tuning_params_coopmat1(const vk_device& device
     result.block_cols = coopmat_block_cols * num_subgroups;
     result.row_split = num_subgroups;
     result.subgroup_size = device->subgroup_size;
+    // RDNA3 WMMA is native wave32; RADV defaults compute to wave64. Wave32 is ~1.25x on
+    // multi-row FA on a 7900 XTX (1.39x best, 0.84x worst: hsk=256 with a 16x GQA ratio at nb=512).
+    // LOCAL A/B (not for upstream): GGML_VK_FA_WAVE64=1 keeps the device default.
+    static const bool fa_wave64 = getenv("GGML_VK_FA_WAVE64") != nullptr;
+    if (!fa_wave64 && device->architecture == vk_device_architecture::AMD_RDNA3 && device->subgroup_size_control &&
+        device->subgroup_min_size <= 32) {
+        result.subgroup_size = 32;
+    }
     result.workgroup_size = num_subgroups * result.subgroup_size;
 
     const uint32_t D_lsb = D ^ (D & (D-1));  // extract lowest set bit
@@ -1457,7 +1465,11 @@ static vk_fa_tuning_params get_fa_tuning_params_coopmat1(const vk_device& device
         (device->vendor_id == VK_VENDOR_ID_AMD && (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4) &&
          // AMD proprietary driver crashes compiling the flip shader
          device->driver_id != vk::DriverId::eAmdProprietary);
-    if (allow_flip && !disable_flip && flip_arch && n_rows >= 64 &&
+    // LOCAL (7900 XTX, wave32): the non-flip shader is 1.15-1.6x faster at hsk >= 256 with GQA <= 8
+    // (Qwen3.8 hs256 GQA6); flip still wins hs64/hs128 (yue2 NAR) and hs256 GQA16.
+    const bool rdna3_w32_noflip = device->architecture == AMD_RDNA3 && result.subgroup_size == 32 &&
+        hsk >= 256 && qk_ratio <= 8 && force_flip == nullptr;
+    if (allow_flip && !disable_flip && !rdna3_w32_noflip && flip_arch && n_rows >= 64 &&
         (result.subgroup_size == 32 || result.subgroup_size == 64) &&
         hsk % 8 == 0 && hsv % 8 == 0 && hsk <= 256 && hsv <= 256 &&
         k_type == v_type && (k_type == GGML_TYPE_F16 || k_type == GGML_TYPE_BF16)) {
